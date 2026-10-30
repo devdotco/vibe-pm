@@ -6,6 +6,7 @@ import { TopBar } from "@/components/pm/TopBar";
 import { getCurrentUser } from "@/lib/auth/session";
 import { listShellOrgs } from "@/lib/auth/shell-orgs";
 import { loadShellNav } from "@erp-ui/server";
+import { SHELL_URL } from "@erp-ui";
 
 export default async function AppLayout({ children }: { children: React.ReactNode }) {
   const user = await getCurrentUser();
@@ -25,7 +26,11 @@ export default async function AppLayout({ children }: { children: React.ReactNod
   //
   // Independent of each other, so asked together rather than one after the
   // other — this layout renders on every navigation.
-  const [orgs, { brand, modules }] = await Promise.all([listShellOrgs(), loadShellNav()]);
+  const [orgs, { brand, modules, parked }] = await Promise.all([listShellOrgs(), loadShellNav({ module: "pm" })]);
+
+  // Beyond the plan's slots: send them to billing. A failed nav yields
+  // parked: [] so an outage never locks anyone out.
+  if (parked.includes("pm")) redirect(`${SHELL_URL}/settings/org/billing?over=pm`);
 
 
   return (
