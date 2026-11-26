@@ -20,6 +20,9 @@ const PUBLIC = [
   "/api/auth/verify",
   "/sign-in",
   "/api/pm/public",
+  // Brigham → Projects, authenticated by a signed Brigham assertion
+  // (lib/auth/brigham-assertion.ts), never a session. Fails closed on its own.
+  "/api/brigham",
   // Inter-service bridge, gated by requireServiceAuth's bearer secret, not a
   // session cookie — callers here have no PM session to send.
   "/api/pm/webhook",
