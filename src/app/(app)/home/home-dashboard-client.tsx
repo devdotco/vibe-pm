@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useState } from "react";
+import { useState, useSyncExternalStore } from "react";
 import { format, parseISO, isBefore } from "date-fns";
 import type { TaskCard, ProjectCard, Collaborator } from "./page";
 import { apiFetch } from "@/lib/base-path";
@@ -16,7 +16,15 @@ interface HomeDashboardClientProps {
   collaborators: Collaborator[];
 }
 
-function getGreeting(name: string): string {
+const noSubscribe = () => () => {};
+
+/**
+ * The greeting depends on the viewer's clock. Rendered on the server it used the server's (UTC)
+ * hour, so Central-time users saw "Good evening" in the HTML and "Good afternoon" in the browser —
+ * a hydration mismatch (React #418). The server pass says "Welcome"; the browser fills in the time.
+ */
+function getGreeting(name: string, mounted: boolean): string {
+  if (!mounted) return `Welcome, ${name.split(" ")[0]}`;
   const hour = new Date().getHours();
   if (hour < 12) return `Good morning, ${name.split(" ")[0]}`;
   if (hour < 18) return `Good afternoon, ${name.split(" ")[0]}`;
@@ -156,7 +164,8 @@ export function HomeDashboardClient({
   const [taskTab, setTaskTab] = useState<TaskTab>("upcoming");
   const [showNewProject, setShowNewProject] = useState(false);
 
-  const greeting = getGreeting(user.name);
+  const mounted = useSyncExternalStore(noSubscribe, () => true, () => false);
+  const greeting = getGreeting(user.name, mounted);
 
   const tabs: { key: TaskTab; label: string; count?: number }[] = [
     { key: "upcoming", label: "Upcoming" },
