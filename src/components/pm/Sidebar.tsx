@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { useEffect, useState, useCallback, useRef } from "react";
+import { useEffect, useState, useCallback } from "react";
 import {
   Home,
   Inbox,
@@ -11,11 +11,11 @@ import {
   LayoutGrid,
   Users,
   Settings,
-  LogOut,
   ChevronDown,
-  ChevronUp,
   Plus,
   X, ClipboardList,
+  Target,
+  Search,
 } from "lucide-react";
 import type { User } from "@/lib/db/schema";
 import { ModuleSidebar, AppRail, buildRailItems, SHELL_URL } from "@erp-ui";
@@ -541,7 +541,7 @@ function WorkspaceSection({
           <ChevronDown size={12} />
         </button>
         <Link
-          href="/workspaces"
+          href={`/workspaces/${team.id}`}
           style={{
             flex: 1,
             fontSize: "11px",
@@ -843,19 +843,7 @@ export function Sidebar({ user, orgs }: SidebarProps) {
   >(undefined);
   const [showNewProject, setShowNewProject] = useState(false);
   const [showNewTeam, setShowNewTeam] = useState(false);
-  const [showUserMenu, setShowUserMenu] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
-  const userMenuRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    const h = (e: MouseEvent) => {
-      if (userMenuRef.current && !userMenuRef.current.contains(e.target as Node)) {
-        setShowUserMenu(false);
-      }
-    };
-    document.addEventListener("mousedown", h);
-    return () => document.removeEventListener("mousedown", h);
-  }, []);
 
   const loadData = useCallback(() => {
     apiFetch("/api/pm/projects")
@@ -939,13 +927,30 @@ export function Sidebar({ user, orgs }: SidebarProps) {
               { label: "My Tasks", href: "/my-tasks", icon: CheckSquare },
               { label: "Projects", href: "/projects", icon: FolderKanban, exact: true },
               { label: "Portfolios", href: "/portfolios", icon: LayoutGrid },
+              { label: "Goals", href: "/goals", icon: Target },
               { label: "Forms", href: "/forms", icon: ClipboardList },
+              { label: "Search", href: "/search", icon: Search },
               { label: "Members", href: "/admin/users", icon: Users },
             ],
           },
         ]}
         user={{ name: user.name, email: user.email }}
-        settingsHref="/admin/users"
+        /*
+         * Settings opens this person's view preferences (GlobalSettingsModal)
+         * rather than linking anywhere: member admin already has its own row
+         * ("Members") above. A footer slot, because the shared sidebar's
+         * settingsHref can only render a link.
+         */
+        footerExtra={
+          <button
+            type="button"
+            className="erp-foot-row"
+            onClick={() => setShowSettings(true)}
+          >
+            <Settings size={14} />
+            <span>Settings</span>
+          </button>
+        }
         /*
          * A real sign-out. "Log out" here was an <a href={withBase("/sign-in")}> — it
          * navigated to the sign-in page and left the session cookie standing,

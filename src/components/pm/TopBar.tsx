@@ -5,6 +5,7 @@ import { useState, useEffect, useRef } from "react";
 import { Search, Plus } from "lucide-react";
 import type { User } from "@/lib/db/schema";
 import { apiFetch } from "@/lib/base-path";
+import { getPageTitle } from "@/lib/pm/page-title";
 
 interface TopBarProps {
   user: User;
@@ -184,12 +185,22 @@ export function TopBar({ user }: TopBarProps) {
   );
 }
 
-function NewTaskModal({ onClose, onCreated }: { onClose: () => void; onCreated: (projectId: string) => void }) {
+/**
+ * The New Task dialog. Exported so other screens (My Tasks' "+ Add task") open
+ * the same flow; `assigneeId` pre-assigns the task, so one created from My
+ * Tasks lands in My Tasks.
+ */
+export function NewTaskModal({ onClose, onCreated, assigneeId }: {
+  onClose: () => void;
+  onCreated: (projectId: string, taskId?: string) => void;
+  assigneeId?: string;
+}) {
   const [title, setTitle] = useState("");
   const [projectId, setProjectId] = useState("");
   const [priority, setPriority] = useState("medium");
   const [projects, setProjects] = useState<{ id: string; name: string; color: string }[]>([]);
   const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     apiFetch("/api/pm/projects").then(r => r.json()).then(d => {
@@ -203,13 +214,20 @@ function NewTaskModal({ onClose, onCreated }: { onClose: () => void; onCreated: 
     e.preventDefault();
     if (!title.trim() || !projectId) return;
     setLoading(true);
-    await apiFetch("/api/pm/tasks", {
+    setError(null);
+    const res = await apiFetch("/api/pm/tasks", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ title: title.trim(), projectId, priority }),
+      body: JSON.stringify({ title: title.trim(), projectId, priority, ...(assigneeId ? { assigneeId } : {}) }),
     });
     setLoading(false);
-    onCreated(projectId);
+    if (!res.ok) {
+      const d = await res.json().catch(() => ({})) as { error?: string };
+      setError(d.error ?? "Could not create the task.");
+      return;
+    }
+    const d = await res.json().catch(() => ({})) as { task?: { id: string } };
+    onCreated(projectId, d.task?.id);
   };
 
   const inputStyle: React.CSSProperties = {
@@ -242,6 +260,7 @@ function NewTaskModal({ onClose, onCreated }: { onClose: () => void; onCreated: 
               <option value="low">Low</option>
             </select>
           </div>
+          {error && <div style={{ fontSize: "12px", color: "#bf2434" }}>{error}</div>}
           <div style={{ display: "flex", gap: "8px", justifyContent: "flex-end", marginTop: "4px" }}>
             <button type="button" onClick={onClose} style={{ padding: "8px 16px", borderRadius: "6px", border: "1px solid var(--border)", background: "transparent", color: "var(--text-secondary)", fontSize: "14px", cursor: "pointer" }}>Cancel</button>
             <button type="submit" disabled={loading || !title.trim() || !projectId} style={{ padding: "8px 16px", borderRadius: "6px", border: "none", background: "var(--accent)", color: "white", fontSize: "14px", fontWeight: 500, cursor: "pointer", opacity: loading || !title.trim() || !projectId ? 0.6 : 1 }}>
@@ -252,23 +271,4 @@ function NewTaskModal({ onClose, onCreated }: { onClose: () => void; onCreated: 
       </div>
     </div>
   );
-}
-
-function getPageTitle(pathname: string): string {
-  if (pathname === "/home") return "Home";
-  if (pathname === "/my-tasks") return "My Tasks";
-  if (pathname === "/inbox") return "Inbox";
-  if (pathname === "/goals") return "Goals";
-  if (pathname === "/portfolios") return "Portfolios";
-  if (pathname === "/projects") return "Projects";
-  if (pathname === "/workspaces") return "Workspaces";
-  if (pathname.startsWith("/search")) return "Search";
-  if (pathname.startsWith("/projects/")) {
-    const parts = pathname.split("/");
-    if (parts.length === 3) return "Project";
-    if (parts[3] === "stats") return "Project Stats";
-    if (parts[3] === "settings") return "Project Settings";
-    if (parts[3] === "milestones") return "Milestones";
-  }
-  return "erp.io PM";
 }
