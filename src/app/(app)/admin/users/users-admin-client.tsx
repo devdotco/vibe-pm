@@ -5,12 +5,27 @@ import { apiFetch, withBase } from "@/lib/base-path";
 interface AdminUser {
   id: string;
   orgId: string;
+  shellRole?: string | null;
   email: string;
   name: string;
   avatarUrl: string | null;
   status: string;
   createdAt: string;
   updatedAt: string;
+}
+
+/** The workspace role from the ERP.io shell, in words. */
+function roleLabel(role?: string | null): string {
+  switch (role) {
+    case "SUPER_ADMIN":
+    case "PLATFORM_ADMIN":
+      return "Owner";
+    case "WORKSPACE_ADMIN":
+    case "ENTITY_ADMIN":
+      return "Admin";
+    default:
+      return "Member";
+  }
 }
 
 export function UsersAdminClient({ initialUsers, canManage }: { initialUsers: AdminUser[]; canManage: boolean }) {
@@ -61,7 +76,7 @@ export function UsersAdminClient({ initialUsers, canManage }: { initialUsers: Ad
             <tr style={{ background: "var(--bg-elevated)", borderBottom: "1px solid var(--border)" }}>
               <th style={{ padding: "10px 16px", textAlign: "left", fontSize: "12px", fontWeight: 600, color: "var(--text-muted)", textTransform: "uppercase" }}>Name</th>
               <th style={{ padding: "10px 16px", textAlign: "left", fontSize: "12px", fontWeight: 600, color: "var(--text-muted)", textTransform: "uppercase" }}>Email</th>
-              <th style={{ padding: "10px 16px", textAlign: "left", fontSize: "12px", fontWeight: 600, color: "var(--text-muted)", textTransform: "uppercase" }}>Org</th>
+              <th style={{ padding: "10px 16px", textAlign: "left", fontSize: "12px", fontWeight: 600, color: "var(--text-muted)", textTransform: "uppercase" }}>Role</th>
               <th style={{ padding: "10px 16px", textAlign: "left", fontSize: "12px", fontWeight: 600, color: "var(--text-muted)", textTransform: "uppercase" }}>Status</th>
               <th style={{ padding: "10px 16px", textAlign: "left", fontSize: "12px", fontWeight: 600, color: "var(--text-muted)", textTransform: "uppercase" }}>Joined</th>
             </tr>
@@ -87,7 +102,7 @@ export function UsersAdminClient({ initialUsers, canManage }: { initialUsers: Ad
                   </div>
                 </td>
                 <td style={{ padding: "12px 16px", fontSize: "14px", color: "var(--text-secondary)" }}>{u.email}</td>
-                <td style={{ padding: "12px 16px", fontSize: "12px", color: "var(--text-muted)" }}>{u.orgId}</td>
+                <td style={{ padding: "12px 16px", fontSize: "13px", color: "var(--text-secondary)" }}>{roleLabel(u.shellRole)}</td>
                 <td style={{ padding: "12px 16px" }}>
                   <button
                     onClick={() => canManage && toggleStatus(u.id, u.status)}
