@@ -34,6 +34,8 @@ psql "$DATABASE_URL" -f drizzle/0006_forms.sql 2>&1 | grep -v "^psql\|already ex
 psql "$DATABASE_URL" -f drizzle/0007_perf_indexes.sql 2>&1 | grep -v "^psql\|already exists\|duplicate" || true
 # 0008: project_settings.custom_fields (list-view custom field columns). IF NOT EXISTS.
 psql "$DATABASE_URL" -f drizzle/0008_project_custom_fields.sql 2>&1 | grep -v "^psql\|already exists\|duplicate" || true
+# 0009: project_channel_links (missing in prod; 0000 never ran there). IF NOT EXISTS.
+psql "$DATABASE_URL" -f drizzle/0009_project_channel_links.sql 2>&1 | grep -v "^psql\|already exists\|duplicate" || true
 echo "[startup] Incremental migrations done."
 
 echo "[startup] Starting Next.js..."

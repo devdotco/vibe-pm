@@ -13,7 +13,7 @@ interface Section { id: string; name: string; position: number; color?: string |
 interface Task {
   id: string; title: string; status: string; priority: string; dueDate: string | null;
   assigneeId: string | null; sectionId: string | null; position: number; labels: string[];
-  completedAt: string | null; createdAt?: string; parentTaskId?: string | null;
+  completedAt: string | null; createdAt?: string; startDate?: string | null; parentTaskId?: string | null;
   assignees?: Array<{ id: string; name: string; email: string }>;
   subtaskCount?: number; commentCount?: number; attachmentCount?: number;
 }
@@ -633,8 +633,50 @@ function CalendarView({ tasks, onTaskClick }: { tasks: Task[]; onTaskClick: (id:
 
 // ── Timeline / Gantt View ─────────────────────────────────────────────────────
 
+const MS_DAY = 24 * 60 * 60 * 1000;
+/** A date-only string ("2026-12-14") as local midnight, so bars don't shift a day west of UTC. */
+function dayMs(s: string): number {
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(s);
+  return m ? new Date(+m[1], +m[2] - 1, +m[3]).getTime() : new Date(s).getTime();
+}
+
 function TimelineView({ tasks, sections, onTaskClick }: { tasks: Task[]; sections: Section[]; onTaskClick: (id: string) => void }) {
+  const scrollRef = useRef<HTMLDivElement>(null);
   const tasksWithDates = tasks.filter(t => t.dueDate);
+
+  const DAY_WIDTH = 28;
+  const ROW_HEIGHT = 40;
+  const LEFT_COL = 240;
+  const HEADER_H = 36;
+
+  // A bar runs from the start date (or, without one, the creation date, but never more than two weeks
+  // before the due date) to the end of the due day.
+  const span = (t: Task) => {
+    const end = t.dueDate ? dayMs(t.dueDate) + MS_DAY : Date.now();
+    let start = t.startDate ? dayMs(t.startDate) : t.createdAt ? new Date(t.createdAt).getTime() : end - MS_DAY;
+    if (!t.startDate) start = Math.max(start, end - 14 * MS_DAY);
+    if (start >= end) start = end - MS_DAY;
+    return { start, end };
+  };
+
+  const spans = tasksWithDates.map(span);
+  const today = new Date(); today.setHours(0, 0, 0, 0);
+  const minDate = Math.min(today.getTime(), ...spans.map(s => s.start));
+  const maxDate = Math.max(today.getTime() + MS_DAY, ...spans.map(s => s.end));
+  const rangeStart = new Date(minDate - 7 * MS_DAY); rangeStart.setHours(0, 0, 0, 0);
+  // Weeks start on Monday.
+  rangeStart.setDate(rangeStart.getDate() - ((rangeStart.getDay() + 6) % 7));
+  const rangeEnd = maxDate + 21 * MS_DAY;
+  const totalDays = Math.ceil((rangeEnd - rangeStart.getTime()) / MS_DAY);
+  const totalWidth = Math.max(totalDays * DAY_WIDTH, 400);
+  const x = (ms: number) => ((ms - rangeStart.getTime()) / MS_DAY) * DAY_WIDTH;
+  const todayLeft = x(Date.now());
+
+  const scrollToToday = useCallback((smooth = true) => {
+    const el = scrollRef.current;
+    if (el) el.scrollTo({ left: Math.max(0, todayLeft - 7 * DAY_WIDTH), behavior: smooth ? "smooth" : "auto" });
+  }, [todayLeft]);
+  useEffect(() => { scrollToToday(false); }, [scrollToToday]);
 
   if (tasksWithDates.length === 0) {
     return (
@@ -648,151 +690,79 @@ function TimelineView({ tasks, sections, onTaskClick }: { tasks: Task[]; section
     );
   }
 
-  // Compute date range
-  const dueDates = tasksWithDates.map(t => new Date(t.dueDate!).getTime());
-  const createdDates = tasks.map(t => t.createdAt ? new Date(t.createdAt).getTime() : Date.now()).filter(n => !isNaN(n));
-  const minDate = Math.min(...createdDates, ...dueDates);
-  const maxDate = Math.max(...dueDates);
-  const MS_DAY = 24 * 60 * 60 * 1000;
-  const startDate = new Date(minDate - 7 * MS_DAY);
-  const endDate = new Date(maxDate + 14 * MS_DAY);
-  const totalMs = endDate.getTime() - startDate.getTime();
-  const totalDays = Math.ceil(totalMs / MS_DAY);
-
-  const DAY_WIDTH = 28;
-  const ROW_HEIGHT = 40;
-  const LEFT_COL = 220;
-  const HEADER_H = 36;
-  const totalWidth = Math.max(totalDays * DAY_WIDTH, 400);
-
-  // Week label markers
   const weekLabels: { label: string; left: number }[] = [];
-  const cursor = new Date(startDate);
-  while (cursor <= endDate) {
-    const left = ((cursor.getTime() - startDate.getTime()) / MS_DAY) * DAY_WIDTH;
-    weekLabels.push({ label: cursor.toLocaleDateString("en-US", { month: "short", day: "numeric" }), left });
-    cursor.setDate(cursor.getDate() + 7);
-  }
+  for (let c = new Date(rangeStart); c.getTime() <= rangeEnd; c.setDate(c.getDate() + 7))
+    weekLabels.push({ label: c.toLocaleDateString("en-US", { month: "short", day: "numeric" }), left: x(c.getTime()) });
 
-  // Today marker
-  const todayLeft = ((Date.now() - startDate.getTime()) / MS_DAY) * DAY_WIDTH;
-
-  // Bar props per task
-  const barProps = (t: Task) => {
-    const start = t.createdAt ? new Date(t.createdAt).getTime() : Date.now();
-    const end = t.dueDate ? new Date(t.dueDate).getTime() : start;
-    const left = ((start - startDate.getTime()) / MS_DAY) * DAY_WIDTH;
-    const width = Math.max(DAY_WIDTH, ((end - start) / MS_DAY) * DAY_WIDTH);
-    return { left: Math.max(0, left), width };
-  };
-
-  // Group rows: sections then ungrouped
   type RowItem = { kind: "section"; name: string } | { kind: "task"; task: Task };
   const rows: RowItem[] = [];
-  const addedIds = new Set<string>();
-
+  const added = new Set<string>();
   for (const sec of sections) {
-    const secTasks = tasks.filter(t => t.sectionId === sec.id);
+    const secTasks = tasks.filter(t => t.sectionId === sec.id && !t.parentTaskId);
     if (secTasks.length === 0) continue;
     rows.push({ kind: "section", name: sec.name });
-    for (const t of secTasks) { rows.push({ kind: "task", task: t }); addedIds.add(t.id); }
+    for (const t of secTasks) { rows.push({ kind: "task", task: t }); added.add(t.id); }
   }
-  const ungrouped = tasks.filter(t => !addedIds.has(t.id));
+  const ungrouped = tasks.filter(t => !added.has(t.id) && !t.parentTaskId);
   if (ungrouped.length > 0) {
     if (sections.length > 0) rows.push({ kind: "section", name: "No section" });
     for (const t of ungrouped) rows.push({ kind: "task", task: t });
   }
 
-  const totalHeight = rows.length * ROW_HEIGHT;
-
+  const sticky = { position: "sticky" as const, left: 0, zIndex: 3 };
   return (
-    <div style={{ display: "flex", height: "100%", overflow: "hidden" }}>
-      {/* Fixed left column */}
-      <div style={{ width: `${LEFT_COL}px`, flexShrink: 0, borderRight: "1px solid var(--border)", display: "flex", flexDirection: "column" }}>
-        <div style={{ height: `${HEADER_H}px`, borderBottom: "1px solid var(--border)", background: "var(--bg-elevated)", display: "flex", alignItems: "center", padding: "0 14px", flexShrink: 0 }}>
-          <span style={{ fontSize: "11px", fontWeight: 600, color: "var(--text-muted)", textTransform: "uppercase" }}>Task</span>
-        </div>
-        <div style={{ flex: 1, overflowY: "auto" }}>
-          {rows.map((row, i) =>
-            row.kind === "section" ? (
-              <div key={i} style={{ height: `${ROW_HEIGHT}px`, padding: "0 14px", display: "flex", alignItems: "center", background: "var(--bg-elevated)", borderBottom: "1px solid var(--border)" }}>
-                <span style={{ fontSize: "11px", fontWeight: 600, color: "var(--text-muted)", textTransform: "uppercase" }}>{row.name}</span>
-              </div>
-            ) : (
-              <div
-                key={i}
-                style={{ height: `${ROW_HEIGHT}px`, padding: "0 14px", display: "flex", alignItems: "center", borderBottom: "1px solid var(--border)", cursor: "pointer" }}
-                onClick={() => onTaskClick(row.task.id)}
-              >
-                <span style={{ fontSize: "13px", color: "var(--text-primary)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{row.task.title}</span>
-              </div>
-            )
-          )}
-        </div>
+    <div style={{ display: "flex", flexDirection: "column", height: "100%" }}>
+      <div style={{ display: "flex", justifyContent: "flex-end", padding: "6px 12px", borderBottom: "1px solid var(--border)" }}>
+        <button onClick={() => scrollToToday()} style={{ fontSize: "12px", padding: "4px 10px", border: "1px solid var(--border)", borderRadius: "6px", background: "var(--bg-elevated)", color: "var(--text-primary)", cursor: "pointer" }}>Today</button>
       </div>
-
-      {/* Scrollable right area */}
-      <div style={{ flex: 1, overflowX: "auto", overflowY: "hidden", display: "flex", flexDirection: "column" }}>
-        <div style={{ width: `${totalWidth}px`, display: "flex", flexDirection: "column", height: `${HEADER_H + totalHeight}px` }}>
-          {/* Week header */}
-          <div style={{ height: `${HEADER_H}px`, position: "relative", borderBottom: "1px solid var(--border)", background: "var(--bg-elevated)", flexShrink: 0 }}>
-            {weekLabels.map((wl, i) => (
-              <div key={i} style={{ position: "absolute", left: `${wl.left}px`, top: 0, height: "100%", display: "flex", alignItems: "center", padding: "0 8px", borderLeft: "1px solid var(--border)" }}>
-                <span style={{ fontSize: "11px", color: "var(--text-muted)", whiteSpace: "nowrap" }}>{wl.label}</span>
-              </div>
-            ))}
-            {/* Today marker in header */}
-            {todayLeft >= 0 && todayLeft <= totalWidth && (
-              <div style={{ position: "absolute", left: `${todayLeft}px`, top: 0, bottom: 0, width: "2px", background: "var(--accent)", opacity: 0.7 }} />
-            )}
-          </div>
-
-          {/* Row bars */}
-          <div style={{ position: "relative", flex: 1 }}>
-            {/* Today vertical line */}
-            {todayLeft >= 0 && todayLeft <= totalWidth && (
-              <div style={{ position: "absolute", left: `${todayLeft}px`, top: 0, bottom: 0, width: "2px", background: "var(--accent)", opacity: 0.3, zIndex: 1 }} />
-            )}
-            {rows.map((row, i) =>
-              row.kind === "section" ? (
-                <div key={i} style={{ height: `${ROW_HEIGHT}px`, background: "var(--bg-elevated)", borderBottom: "1px solid var(--border)" }} />
-              ) : (
-                <div key={i} style={{ height: `${ROW_HEIGHT}px`, position: "relative", borderBottom: "1px solid var(--border)" }}>
-                  {(() => {
-                    const { left, width } = barProps(row.task);
-                    const color = PRIORITY_COLORS[row.task.priority] ?? PRIORITY_COLORS.none;
-                    return (
-                      <button
-                        onClick={() => onTaskClick(row.task.id)}
-                        title={row.task.title}
-                        style={{
-                          position: "absolute",
-                          left: `${left}px`,
-                          width: `${width}px`,
-                          top: "8px",
-                          height: `${ROW_HEIGHT - 16}px`,
-                          background: color + "35",
-                          border: `1.5px solid ${color}`,
-                          borderRadius: "4px",
-                          cursor: "pointer",
-                          padding: "0 6px",
-                          overflow: "hidden",
-                          textAlign: "left",
-                          fontSize: "11px",
-                          color: "var(--text-primary)",
-                          whiteSpace: "nowrap",
-                          textOverflow: "ellipsis",
-                          zIndex: 2,
-                        }}
-                      >
-                        {width > 50 ? row.task.title : ""}
-                      </button>
-                    );
-                  })()}
+      {/* One scroll container: names stay pinned on the left, dates on top, and rows can't drift apart. */}
+      <div ref={scrollRef} style={{ flex: 1, overflow: "auto", position: "relative" }}>
+        <div style={{ width: `${LEFT_COL + totalWidth}px`, position: "relative" }}>
+          <div style={{ display: "flex", height: `${HEADER_H}px`, position: "sticky", top: 0, zIndex: 4, background: "var(--bg-elevated)", borderBottom: "1px solid var(--border)" }}>
+            <div style={{ ...sticky, zIndex: 5, width: `${LEFT_COL}px`, flexShrink: 0, background: "var(--bg-elevated)", borderRight: "1px solid var(--border)", display: "flex", alignItems: "center", padding: "0 14px" }}>
+              <span style={{ fontSize: "11px", fontWeight: 600, color: "var(--text-muted)", textTransform: "uppercase" }}>Task</span>
+            </div>
+            <div style={{ position: "relative", width: `${totalWidth}px` }}>
+              {weekLabels.map((wl, i) => (
+                <div key={i} style={{ position: "absolute", left: `${wl.left}px`, top: 0, height: "100%", display: "flex", alignItems: "center", padding: "0 8px", borderLeft: "1px solid var(--border)" }}>
+                  <span style={{ fontSize: "11px", color: "var(--text-muted)", whiteSpace: "nowrap" }}>{wl.label}</span>
                 </div>
-              )
-            )}
+              ))}
+              <div title="Today" style={{ position: "absolute", left: `${todayLeft}px`, top: 0, bottom: 0, width: "2px", background: "var(--accent)" }} />
+            </div>
           </div>
+          {rows.map((row, i) => (
+            <div key={i} style={{ display: "flex", height: `${ROW_HEIGHT}px`, borderBottom: "1px solid var(--border)", background: row.kind === "section" ? "var(--bg-elevated)" : undefined }}>
+              <div
+                style={{ ...sticky, width: `${LEFT_COL}px`, flexShrink: 0, padding: "0 14px", display: "flex", alignItems: "center", borderRight: "1px solid var(--border)", background: row.kind === "section" ? "var(--bg-elevated)" : "var(--bg)", cursor: row.kind === "task" ? "pointer" : undefined }}
+                onClick={row.kind === "task" ? () => onTaskClick(row.task.id) : undefined}
+              >
+                {row.kind === "section" ? (
+                  <span style={{ fontSize: "11px", fontWeight: 600, color: "var(--text-muted)", textTransform: "uppercase" }}>{row.name}</span>
+                ) : (
+                  <span style={{ fontSize: "13px", color: "var(--text-primary)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", textDecoration: row.task.completedAt ? "line-through" : undefined, opacity: row.task.completedAt ? 0.6 : 1 }}>{row.task.title}</span>
+                )}
+              </div>
+              <div style={{ position: "relative", width: `${totalWidth}px` }}>
+                <div style={{ position: "absolute", left: `${todayLeft}px`, top: 0, bottom: 0, width: "2px", background: "var(--accent)", opacity: 0.25 }} />
+                {row.kind === "task" && row.task.dueDate && (() => {
+                  const s = span(row.task);
+                  const left = x(s.start), width = Math.max(DAY_WIDTH, x(s.end) - left);
+                  const color = PRIORITY_COLORS[row.task.priority] ?? PRIORITY_COLORS.none;
+                  const done = !!row.task.completedAt;
+                  return (
+                    <button
+                      onClick={() => onTaskClick(row.task.id)}
+                      title={`${row.task.title}${row.task.startDate ? ` · ${row.task.startDate} → ` : " · due "}${row.task.dueDate}`}
+                      style={{ position: "absolute", left: `${left}px`, width: `${width}px`, top: "8px", height: `${ROW_HEIGHT - 16}px`, background: color + (done ? "18" : "35"), border: `1.5px solid ${color}`, borderRadius: "4px", cursor: "pointer", padding: "0 6px", overflow: "hidden", textAlign: "left", fontSize: "11px", color: "var(--text-primary)", whiteSpace: "nowrap", textOverflow: "ellipsis", zIndex: 2, opacity: done ? 0.55 : 1 }}
+                    >
+                      {width > 50 ? row.task.title : ""}
+                    </button>
+                  );
+                })()}
+              </div>
+            </div>
+          ))}
         </div>
       </div>
     </div>
