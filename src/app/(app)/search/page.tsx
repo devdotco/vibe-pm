@@ -10,15 +10,24 @@ export default function SearchPage() {
   const router = useRouter();
   const [q, setQ] = useState(searchParams.get("q") ?? "");
   const [type, setType] = useState<"tasks" | "projects" | "comments">("tasks");
-  const [results, setResults] = useState<unknown[]>([]);
+  // Results remember which tab they belong to: switching tabs used to render the previous tab's
+  // rows in the new tab's shape (tasks as comments → r.comment undefined) and crash the page.
+  const [found, setFound] = useState<{ type: string; q: string; rows: unknown[] }>({ type: "tasks", q: "", rows: [] });
   const [loading, setLoading] = useState(false);
+  // A new ⌘K search while already on this page changes ?q= without remounting.
+  useEffect(() => { setQ(searchParams.get("q") ?? ""); }, [searchParams]);
+  const results = found.type === type && found.q === q ? found.rows : [];
 
   useEffect(() => {
-    if (!q || q.length < 2) { setResults([]); return; }
+    if (!q || q.length < 2) { setFound({ type, q, rows: [] }); return; }
+    let live = true;
     setLoading(true);
     apiFetch(`/api/pm/search?q=${encodeURIComponent(q)}&type=${type}`)
       .then(r => r.json())
-      .then(d => { setResults(d.results ?? []); setLoading(false); });
+      .then(d => { if (live) setFound({ type, q, rows: d.results ?? [] }); })
+      .catch(() => { if (live) setFound({ type, q, rows: [] }); })
+      .finally(() => { if (live) setLoading(false); });
+    return () => { live = false; };
   }, [q, type]);
 
   return (
