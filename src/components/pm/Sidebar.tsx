@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { usePathname } from "next/navigation";
+import { usePathname, useRouter } from "next/navigation";
 import { useEffect, useState, useCallback } from "react";
 import {
   Home,
@@ -835,6 +835,7 @@ function GlobalSettingsModal({ onClose }: { onClose: () => void }) {
 // ── Sidebar ────────────────────────────────────────────────────────────────────
 
 export function Sidebar({ user, orgs }: SidebarProps) {
+  const router = useRouter();
   const [projects, setProjects] = useState<Project[]>([]);
   const [teams, setTeams] = useState<Team[]>([]);
   const [unreadCount, setUnreadCount] = useState(0);
@@ -875,6 +876,8 @@ export function Sidebar({ user, orgs }: SidebarProps) {
     setProjects((prev) => [...prev, p]);
     setShowNewProject(false);
     setNewProjectTeamId(undefined);
+    // Open the new project straight away, like the Projects page and Home do.
+    router.push(`/projects/${p.id}`);
   };
 
   const handleTeamCreated = (t: Team) => {

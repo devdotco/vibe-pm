@@ -2,6 +2,7 @@
 import { useEffect, useState } from "react";
 import Link from "next/link";
 import { apiFetch } from "@/lib/base-path";
+import { dateOnly } from "@/lib/pm/dates";
 
 interface Assignee { id: string; name: string; avatarUrl: string | null; }
 interface PortfolioProject {
@@ -40,7 +41,7 @@ function Avatar({ name, avatarUrl, size = 24 }: { name: string; avatarUrl?: stri
 function ProjectCard({ project }: { project: PortfolioProject }) {
   const today = new Date().toISOString().slice(0, 10);
   const isOverdue = project.dueDate && project.dueDate < today && project.status !== 'completed';
-  const overdueDays = isOverdue ? Math.floor((Date.now() - new Date(project.dueDate!).getTime()) / 86400000) : 0;
+  const overdueDays = isOverdue ? Math.floor((Date.now() - dateOnly(project.dueDate!).getTime()) / 86400000) : 0;
 
   return (
     <Link href={`/projects/${project.id}`} style={{ textDecoration: 'none' }}>

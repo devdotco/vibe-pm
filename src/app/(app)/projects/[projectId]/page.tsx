@@ -7,6 +7,7 @@ import { TaskDetailPanel } from "@/components/pm/task/TaskDetailPanel";
 import { getPusherClient } from "@/lib/pusher/client";
 import type { CompletedScope } from "@/lib/pm/completed-scope";
 import { apiFetch, withBase } from "@/lib/base-path";
+import { dateOnly } from "@/lib/pm/dates";
 
 interface Project { id: string; name: string; color: string; status: string; description: string | null; orgId: string; defaultView?: string | null; isPublic?: boolean; }
 interface Section { id: string; name: string; position: number; color?: string | null; }
@@ -381,7 +382,7 @@ function MilestonesView({ projectId }: { projectId: string }) {
       <div style={{ display: "flex", flexDirection: "column", gap: "12px", maxWidth: "680px" }}>
         {milestones.map(ms => {
           const isReached = ms.status === "reached";
-          const isOverdue = !isReached && new Date(ms.dueDate) < new Date();
+          const isOverdue = !isReached && dateOnly(ms.dueDate).getTime() + 86400000 <= Date.now();
           const isEditing = editingId === ms.id;
           return (
             <div key={ms.id} style={{
@@ -422,7 +423,7 @@ function MilestonesView({ projectId }: { projectId: string }) {
                     {ms.description && <div style={{ fontSize: "13px", color: "var(--text-muted)", marginTop: "3px" }}>{ms.description}</div>}
                     <div style={{ marginTop: "6px", display: "flex", gap: "10px", alignItems: "center" }}>
                       <span style={{ fontSize: "12px", color: isReached ? "var(--positive)" : isOverdue ? "var(--negative)" : "var(--text-muted)" }}>
-                        {isReached ? "Reached" : isOverdue ? "Overdue" : "Due"} {new Date(ms.dueDate).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" })}
+                        {isOverdue ? "Overdue" : "Due"} {dateOnly(ms.dueDate).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" })}
                       </span>
                       {ms.reachedAt && <span style={{ fontSize: "12px", color: "var(--positive)" }}>· reached {new Date(ms.reachedAt).toLocaleDateString("en-US", { month: "short", day: "numeric" })}</span>}
                     </div>

@@ -367,8 +367,9 @@ function FilterPanel({ filters, sections, taskAssignees, onFilters, onClose }: {
     || filters.hiddenSections.length > 0 || filters.assignees.length > 0
     || filters.completion !== "all";
 
+  // Only this project's sections: offering defaults it doesn't have ("In Review") hides nothing.
   const sectionNames = sections.length > 0
-    ? [...new Set([...sections.map(s => s.name), ...ALL_SECTION_NAMES])]
+    ? [...new Set(sections.map(s => s.name))]
     : ALL_SECTION_NAMES;
 
   const visibleAssignees = taskAssignees.filter(a =>

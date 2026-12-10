@@ -10,6 +10,7 @@ import { useState, useCallback, useEffect, useRef } from "react";
 import { PriorityDot } from "@/components/pm/PriorityBadge";
 import { apiFetch } from "@/lib/base-path";
 import { NO_SECTION_KEY, NO_SECTION_LABEL, hasNoVisibleSection } from "@/lib/pm/sections";
+import { dateOnly } from "@/lib/pm/dates";
 
 interface Section { id: string; name: string; position: number; }
 interface Task { id: string; title: string; status: string; priority: string; dueDate: string | null; assigneeId: string | null; sectionId: string | null; position: number; labels: string[]; completedAt: string | null; }
@@ -90,8 +91,8 @@ function TaskCard({ task, onClick, selected, onToggleSelect, anySelected }: {
         </div>
       )}
       {task.dueDate && (
-        <div style={{ marginTop: "8px", fontSize: "11px", color: new Date(task.dueDate) < new Date() && !done ? "var(--negative)" : "var(--text-muted)" }}>
-          📅 {new Date(task.dueDate).toLocaleDateString("en-US", { month: "short", day: "numeric" })}
+        <div style={{ marginTop: "8px", fontSize: "11px", color: dateOnly(task.dueDate).getTime() + 86400000 <= Date.now() && !done ? "var(--negative)" : "var(--text-muted)" }}>
+          📅 {dateOnly(task.dueDate).toLocaleDateString("en-US", { month: "short", day: "numeric" })}
         </div>
       )}
     </div>

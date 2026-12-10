@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useMemo, useEffect, useState } from "react";
 import { UserAvatar } from "@/components/pm/UserAvatar";
 
 export interface OrgPerson { id: string; name: string; email: string; avatarUrl?: string | null; }
@@ -20,6 +20,8 @@ export function PersonPicker({
   autoFocus?: boolean;
 }) {
   const [q, setQ] = useState("");
+  // After the parent adds the person and resets the selection, start the search over.
+  useEffect(() => { if (!value) setQ(""); }, [value]);
   const options = useMemo(() => {
     const needle = q.trim().toLowerCase();
     return people
