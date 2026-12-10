@@ -98,6 +98,8 @@ export const projectSettings = pgTable("project_settings", {
     .array()
     .default(["task.created", "task.completed", "task.overdue"])
     .notNull(),
+  // Names of the project's custom field columns (drizzle/0008).
+  customFields: jsonb("custom_fields").$type<string[]>().default([]).notNull(),
   createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
 });
