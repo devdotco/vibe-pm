@@ -22,10 +22,15 @@ export default function RootLayout({
   return (
     <html lang="en" className={`h-full ${geistSans.variable} ${geistMono.variable}`}>
       <body className="h-full">
+        {/* Cloudflare Email Obfuscation (on for the erp.io zone) rewrites addresses in the HTML to
+            "[email protected]" + a decoder script; React then sees different text while hydrating
+            (error #418). These markers tell Cloudflare to leave the app's HTML alone. */}
+        <span hidden dangerouslySetInnerHTML={{ __html: "<!--email_off-->" }} />
         {/* Outside the route groups so a tab left open across a deploy recovers
             on every page, including /sign-in. */}
         <StaleBuildReloader />
         {children}
+        <span hidden dangerouslySetInnerHTML={{ __html: "<!--/email_off-->" }} />
       </body>
     </html>
   );
