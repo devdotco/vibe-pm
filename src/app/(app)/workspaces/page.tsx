@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react";
 import Link from "next/link";
 import { apiFetch } from "@/lib/base-path";
+import { PersonPicker, PersonRow, type OrgPerson } from "@/components/pm/PersonPicker";
 
 interface Team {
   id: string;
@@ -25,6 +26,9 @@ interface Member {
   userId: string;
   role: string;
   joinedAt: string;
+  name: string | null;
+  email: string | null;
+  avatarUrl: string | null;
 }
 
 const EMOJIS = ["🏢", "🚀", "💡", "🎯", "⚡", "🌱"];
@@ -158,10 +162,12 @@ function NewTeamModal({
 
 function AddMemberModal({
   teamId,
+  existing,
   onClose,
   onAdded,
 }: {
   teamId: string;
+  existing: Member[];
   onClose: () => void;
   onAdded: (m: Member) => void;
 }) {
@@ -169,6 +175,15 @@ function AddMemberModal({
   const [role, setRole] = useState("member");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
+  const [people, setPeople] = useState<OrgPerson[]>([]);
+
+  // The org's people (GET /api/pm/admin/users is scoped to the caller's org).
+  useEffect(() => {
+    apiFetch("/api/pm/admin/users")
+      .then((r) => r.json())
+      .then((d: { users?: OrgPerson[] }) => setPeople(d.users ?? []))
+      .catch(() => setError("Could not load people"));
+  }, []);
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -191,19 +206,26 @@ function AddMemberModal({
 
   return (
     <div style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.4)", display: "flex", alignItems: "center", justifyContent: "center", zIndex: 1100 }} onClick={onClose}>
-      <div style={{ background: "var(--bg-elevated)", border: "1px solid var(--border)", borderRadius: "12px", padding: "24px", width: "360px", boxShadow: "0 20px 60px rgba(0,0,0,0.15)" }} onClick={(e) => e.stopPropagation()}>
+      <div style={{ background: "var(--bg-elevated)", border: "1px solid var(--border)", borderRadius: "12px", padding: "24px", width: "400px", boxShadow: "0 20px 60px rgba(0,0,0,0.15)" }} onClick={(e) => e.stopPropagation()}>
         <h2 style={{ fontSize: "15px", fontWeight: 600, marginBottom: "16px", color: "var(--text-primary)" }}>Add Member</h2>
         {error && <div style={{ fontSize: "12px", color: "var(--negative)", marginBottom: "10px" }}>{error}</div>}
         <form onSubmit={submit} style={{ display: "flex", flexDirection: "column", gap: "12px" }}>
           <div>
-            <label style={{ fontSize: "11px", fontWeight: 600, color: "var(--text-muted)", display: "block", marginBottom: "5px", textTransform: "uppercase" }}>User ID</label>
-            <input autoFocus value={userId} onChange={(e) => setUserId(e.target.value)} placeholder="User UUID" style={{ width: "100%", padding: "7px 10px", border: "1px solid var(--border)", borderRadius: "6px", fontSize: "13px", background: "var(--bg)", color: "var(--text-primary)", outline: "none" }} />
+            <label style={{ fontSize: "11px", fontWeight: 600, color: "var(--text-muted)", display: "block", marginBottom: "5px", textTransform: "uppercase" }}>Person</label>
+            <PersonPicker
+              autoFocus
+              people={people}
+              exclude={new Set(existing.map((m) => m.userId))}
+              value={userId}
+              onChange={setUserId}
+            />
           </div>
           <div>
             <label style={{ fontSize: "11px", fontWeight: 600, color: "var(--text-muted)", display: "block", marginBottom: "5px", textTransform: "uppercase" }}>Role</label>
             <select value={role} onChange={(e) => setRole(e.target.value)} style={{ width: "100%", padding: "7px 10px", border: "1px solid var(--border)", borderRadius: "6px", fontSize: "13px", background: "var(--bg)", color: "var(--text-primary)", outline: "none" }}>
               <option value="member">Member</option>
               <option value="admin">Admin</option>
+              <option value="owner">Owner</option>
             </select>
           </div>
           <div style={{ display: "flex", gap: "8px", justifyContent: "flex-end" }}>
@@ -296,13 +318,26 @@ export default function WorkspacesPage() {
                 >
                   <span style={{ fontSize: "24px" }}>{team.icon ?? "🏢"}</span>
                   <div style={{ flex: 1 }}>
-                    <div style={{ fontSize: "15px", fontWeight: 600, color: "var(--text-primary)" }}>{team.name}</div>
+                    <Link
+                      href={`/workspaces/${team.id}`}
+                      onClick={(e) => e.stopPropagation()}
+                      style={{ fontSize: "15px", fontWeight: 600, color: "var(--text-primary)", textDecoration: "none" }}
+                    >
+                      {team.name}
+                    </Link>
                     {team.description && (
                       <div style={{ fontSize: "12px", color: "var(--text-muted)", marginTop: "2px" }}>{team.description}</div>
                     )}
                   </div>
                   <div style={{ display: "flex", gap: "8px", alignItems: "center" }}>
                     <span style={{ fontSize: "12px", color: "var(--text-muted)" }}>{teamProjects.length} project{teamProjects.length !== 1 ? "s" : ""}</span>
+                    <Link
+                      href={`/workspaces/${team.id}`}
+                      onClick={(e) => e.stopPropagation()}
+                      style={{ fontSize: "12px", color: "var(--accent)", textDecoration: "none", padding: "3px 8px", border: "1px solid var(--border)", borderRadius: "5px" }}
+                    >
+                      Open →
+                    </Link>
                     <span style={{ fontSize: "12px", color: "var(--text-muted)", transform: isExpanded ? "rotate(180deg)" : "rotate(0)", transition: "transform 0.1s", display: "inline-block" }}>▾</span>
                   </div>
                 </div>
@@ -346,20 +381,19 @@ export default function WorkspacesPage() {
                           </button>
                         </div>
                         {teamMembers.length === 0 ? (
-                          <div style={{ fontSize: "12px", color: "var(--text-muted)", fontStyle: "italic" }}>No members loaded.</div>
+                          <div style={{ fontSize: "12px", color: "var(--text-muted)", fontStyle: "italic" }}>{members[team.id] ? "No members yet." : "Loading members…"}</div>
                         ) : (
                           <div style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
                             {teamMembers.map((m) => (
-                              <div key={m.id} style={{ display: "flex", alignItems: "center", gap: "8px", padding: "4px 0" }}>
-                                <div style={{ width: "24px", height: "24px", borderRadius: "50%", background: "var(--accent-subtle)", display: "flex", alignItems: "center", justifyContent: "center", fontSize: "11px", fontWeight: 600, color: "var(--accent)", flexShrink: 0 }}>
-                                  {m.userId.charAt(0).toUpperCase()}
-                                </div>
-                                <span style={{ fontSize: "12px", color: "var(--text-muted)", fontFamily: "monospace" }}>
-                                  {m.userId.slice(0, 8)}…
-                                </span>
-                                <span style={{ fontSize: "11px", padding: "1px 6px", borderRadius: "10px", background: "var(--panel-hover)", color: "var(--text-muted)", textTransform: "capitalize" }}>
-                                  {m.role}
-                                </span>
+                              <div key={m.id} style={{ padding: "4px 0" }}>
+                                <PersonRow
+                                  userId={m.userId} name={m.name} email={m.email} avatarUrl={m.avatarUrl} size={24}
+                                  trailing={
+                                    <span style={{ fontSize: "11px", padding: "1px 6px", borderRadius: "10px", background: "var(--panel-hover)", color: "var(--text-muted)", textTransform: "capitalize", flexShrink: 0 }}>
+                                      {m.role}
+                                    </span>
+                                  }
+                                />
                               </div>
                             ))}
                           </div>
@@ -387,6 +421,7 @@ export default function WorkspacesPage() {
       {addMemberForTeam && (
         <AddMemberModal
           teamId={addMemberForTeam}
+          existing={members[addMemberForTeam] ?? []}
           onClose={() => setAddMemberForTeam(null)}
           onAdded={(m) => {
             setMembers((prev) => ({
