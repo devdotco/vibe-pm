@@ -1,10 +1,20 @@
 "use client";
 
-import { useState, useEffect, useCallback, useMemo } from "react";
+import { useState, useEffect, useCallback, useMemo, useRef } from "react";
+import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { format, parseISO, isBefore, startOfDay, endOfDay, addDays } from "date-fns";
-import { apiFetch } from "@/lib/base-path";
-import { withBase } from "@/lib/base-path";
+import { apiFetch, withBase } from "@/lib/base-path";
 import { RECENT_COMPLETED_DAYS, type CompletedScope } from "@/lib/pm/completed-scope";
+import {
+  GROUP_OPTIONS, MY_TASK_COLUMNS, groupRows, gridTemplate, matchesSearch, statusMoveRequests, taskHref,
+  type BoardStatus, type GroupMode, type MyTaskColumn,
+} from "@/lib/pm/my-tasks";
+import { PriorityBadge } from "@/components/pm/PriorityBadge";
+import { NewTaskModal } from "@/components/pm/TopBar";
+import { MyTasksBoard } from "@/components/pm/my-tasks/MyTasksBoard";
+import { MyTasksCalendar } from "@/components/pm/my-tasks/MyTasksCalendar";
+import { MyTasksFiles } from "@/components/pm/my-tasks/MyTasksFiles";
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -31,7 +41,6 @@ const PRIORITY_ORDER: Record<string, number> = { urgent: 0, high: 1, medium: 2, 
 const PRIORITY_COLORS: Record<string, string> = {
   urgent: "#ef4444", high: "#f97316", medium: "#eab308", low: "#22c55e", none: "#9ca3af",
 };
-const GRID_COLS = "8px 22px 16px 1fr 90px 100px 140px 130px 28px";
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -213,50 +222,154 @@ function FilterPanel({ filters, onFilters, onClose }: {
   );
 }
 
+// ── Small popover helper ──────────────────────────────────────────────────────
+
+function useOutsideClose(open: boolean, onClose: () => void) {
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (e: MouseEvent) => { if (ref.current && !ref.current.contains(e.target as Node)) onClose(); };
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") onClose(); };
+    document.addEventListener("mousedown", onDown);
+    document.addEventListener("keydown", onKey);
+    return () => { document.removeEventListener("mousedown", onDown); document.removeEventListener("keydown", onKey); };
+  }, [open, onClose]);
+  return ref;
+}
+
+const POPOVER: React.CSSProperties = {
+  position: "absolute", top: "calc(100% + 4px)", right: 0, zIndex: 300,
+  background: "var(--bg-elevated)", border: "1px solid var(--border)", borderRadius: "8px",
+  boxShadow: "0 8px 24px rgba(0,0,0,0.12)", minWidth: "190px", padding: "4px",
+};
+const MENU_ITEM: React.CSSProperties = {
+  display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px",
+  width: "100%", padding: "7px 12px", background: "none", border: "none",
+  cursor: "pointer", fontSize: "13px", borderRadius: "4px", color: "var(--text-primary)", textAlign: "left",
+};
+const MENU_LABEL: React.CSSProperties = {
+  fontSize: "10.5px", fontWeight: 600, color: "var(--text-muted)", textTransform: "uppercase",
+  letterSpacing: "0.05em", padding: "6px 12px 4px",
+};
+
+/** Column visibility, shared by the toolbar's Options and the header's "+". */
+function ColumnOptions({ visible, onToggle, completedScope, onLoadAllCompleted }: {
+  visible: MyTaskColumn[]; onToggle: (c: MyTaskColumn) => void;
+  completedScope: CompletedScope; onLoadAllCompleted: () => void;
+}) {
+  return (
+    <div style={POPOVER} role="menu">
+      <div style={MENU_LABEL}>Columns</div>
+      {MY_TASK_COLUMNS.map(c => (
+        <label key={c.key} style={{ ...MENU_ITEM, justifyContent: "flex-start", cursor: "pointer" }}>
+          <input type="checkbox" checked={visible.includes(c.key)} onChange={() => onToggle(c.key)} style={{ accentColor: "var(--accent)" }} />
+          {c.label}
+        </label>
+      ))}
+      <div style={{ borderTop: "1px solid var(--border)", margin: "4px 0" }} />
+      <div style={MENU_LABEL}>Completed tasks</div>
+      <button
+        style={{ ...MENU_ITEM, color: completedScope === "all" ? "var(--text-muted)" : "var(--text-primary)" }}
+        disabled={completedScope === "all"}
+        onClick={onLoadAllCompleted}
+      >
+        {completedScope === "all" ? "Showing all completed" : `Last ${RECENT_COMPLETED_DAYS} days · load all`}
+      </button>
+    </div>
+  );
+}
+
+// ── Row menu ──────────────────────────────────────────────────────────────────
+
+function RowMenu({ row, visible, onToggle }: { row: TaskRow; visible: boolean; onToggle: (id: string, status: string) => void }) {
+  const [open, setOpen] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const close = useCallback(() => setOpen(false), []);
+  const ref = useOutsideClose(open, close);
+  const router = useRouter();
+  const href = taskHref(row.task.projectId, row.task.id);
+  const done = row.task.status === "completed";
+
+  const copy = async () => {
+    const url = `${window.location.origin}${withBase(href)}`;
+    try { await navigator.clipboard.writeText(url); } catch { window.prompt("Copy this link", url); }
+    setCopied(true);
+    setTimeout(() => { setCopied(false); setOpen(false); }, 900);
+  };
+
+  return (
+    <div ref={ref} style={{ position: "relative", display: "flex", alignItems: "center", justifyContent: "center" }} onClick={e => e.stopPropagation()}>
+      <button
+        aria-label="Task actions"
+        aria-haspopup="menu"
+        aria-expanded={open}
+        onClick={() => setOpen(o => !o)}
+        style={{ background: "none", border: "none", cursor: "pointer", color: "var(--text-muted)", fontSize: "13px", padding: "2px 4px", visibility: visible || open ? "visible" : "hidden" }}
+      >···</button>
+      {open && (
+        <div style={{ ...POPOVER, minWidth: "180px" }} role="menu">
+          <button role="menuitem" style={MENU_ITEM} onClick={() => { setOpen(false); router.push(href); }}>Open</button>
+          <button role="menuitem" style={MENU_ITEM} onClick={() => { setOpen(false); onToggle(row.task.id, row.task.status); }}>
+            {done ? "Mark incomplete" : "Mark complete"}
+          </button>
+          <button role="menuitem" style={MENU_ITEM} onClick={copy}>{copied ? "Link copied" : "Copy link"}</button>
+        </div>
+      )}
+    </div>
+  );
+}
+
 // ── Task row ──────────────────────────────────────────────────────────────────
 
 function TaskItem({
-  row, onToggle, subtasks,
+  row, onToggle, subtasks, columns,
 }: {
-  row: TaskRow; onToggle: (id: string, status: string) => void; subtasks: TaskRow[];
+  row: TaskRow; onToggle: (id: string, status: string) => void; subtasks: TaskRow[]; columns: MyTaskColumn[];
 }) {
+  const router = useRouter();
   const [expanded, setExpanded] = useState(false);
   const [hovered, setHovered] = useState(false);
   const done = row.task.status === "completed";
   const isOverdue = row.task.dueDate && !done && isBefore(parseISO(row.task.dueDate), startOfDay(new Date()));
   const isNew = Date.now() - new Date(row.task.createdAt).getTime() < 24 * 60 * 60 * 1000;
   const hasSubtasks = subtasks.length > 0 || row.subtaskCount > 0;
+  const grid = gridTemplate(columns);
+  const href = taskHref(row.task.projectId, row.task.id);
+  const show = (c: MyTaskColumn) => columns.includes(c);
 
   return (
     <>
       <div
         onMouseEnter={() => setHovered(true)}
         onMouseLeave={() => setHovered(false)}
+        // The whole row opens the task; buttons inside stop the click.
+        onClick={() => router.push(href)}
         style={{
-          display: "grid", gridTemplateColumns: GRID_COLS,
+          display: "grid", gridTemplateColumns: grid,
           alignItems: "center", minHeight: "36px",
           borderBottom: "1px solid var(--border)",
           background: hovered ? "var(--panel-hover)" : "transparent",
-          opacity: done ? 0.55 : 1,
+          opacity: done ? 0.55 : 1, cursor: "pointer",
         }}
       >
         {/* Blue dot */}
         <div style={{ display: "flex", alignItems: "center", justifyContent: "center" }}>
           {isNew && !done && (
-            <div style={{ width: "7px", height: "7px", borderRadius: "50%", background: "#2563eb" }} />
+            <div title="Assigned in the last day" style={{ width: "7px", height: "7px", borderRadius: "50%", background: "#2563eb" }} />
           )}
         </div>
 
         {/* Checkbox */}
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "center" }}>
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "center" }} onClick={e => e.stopPropagation()}>
           <Checkbox done={done} onToggle={() => onToggle(row.task.id, row.task.status)} />
         </div>
 
         {/* Expand arrow */}
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "center" }}>
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "center" }} onClick={e => e.stopPropagation()}>
           {hasSubtasks && (
             <button
               onClick={() => setExpanded(x => !x)}
+              aria-label={expanded ? "Hide subtasks" : "Show subtasks"}
               style={{
                 background: "none", border: "none", cursor: "pointer", padding: 0,
                 color: "var(--text-muted)", fontSize: "9px", lineHeight: 1,
@@ -269,11 +382,15 @@ function TaskItem({
 
         {/* Name */}
         <div style={{ display: "flex", alignItems: "center", gap: "5px", padding: "0 8px", overflow: "hidden" }}>
-          <span style={{
-            fontSize: "13px", color: "var(--text-primary)",
-            overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap",
-            textDecoration: done ? "line-through" : "none", flexShrink: 1, minWidth: 0,
-          }}>{row.task.title}</span>
+          <Link
+            href={href}
+            onClick={e => e.stopPropagation()}
+            style={{
+              fontSize: "13px", color: "var(--text-primary)",
+              overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap",
+              textDecoration: done ? "line-through" : "none", flexShrink: 1, minWidth: 0,
+            }}
+          >{row.task.title}</Link>
           {row.commentCount > 0 && (
             <span style={{ fontSize: "10px", color: "var(--text-muted)", flexShrink: 0, display: "flex", alignItems: "center", gap: "2px" }}>
               💬 {row.commentCount}
@@ -289,56 +406,61 @@ function TaskItem({
           )}
         </div>
 
-        {/* Due date */}
-        <div style={{ padding: "0 8px", fontSize: "12px", color: isOverdue ? "#ef4444" : row.task.dueDate ? "var(--text-secondary)" : "var(--text-muted)" }}>
-          {row.task.dueDate ? format(parseISO(row.task.dueDate), "MMM d") : ""}
-        </div>
+        {show("dueDate") && (
+          <div style={{ padding: "0 8px", fontSize: "12px", color: isOverdue ? "#ef4444" : row.task.dueDate ? "var(--text-secondary)" : "var(--text-muted)" }}>
+            {row.task.dueDate ? format(parseISO(row.task.dueDate), "MMM d") : ""}
+          </div>
+        )}
 
-        {/* Collaborators */}
-        <div style={{ padding: "0 8px" }}>
-          <AvatarStack assignees={row.assignees} />
-        </div>
+        {show("collaborators") && (
+          <div style={{ padding: "0 8px" }}>
+            <AvatarStack assignees={row.assignees} />
+          </div>
+        )}
 
-        {/* Project badge */}
-        <div style={{ padding: "0 8px", overflow: "hidden" }}>
-          <span style={{
-            display: "inline-flex", alignItems: "center", gap: "4px",
-            padding: "2px 7px", borderRadius: "10px", fontSize: "11px",
-            background: `${row.projectColor}22`, color: row.projectColor,
-            border: `1px solid ${row.projectColor}44`,
-            maxWidth: "128px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap",
-          }}>
-            <span style={{ width: "5px", height: "5px", borderRadius: "50%", background: row.projectColor, flexShrink: 0 }} />
-            {row.projectName}
-          </span>
-        </div>
+        {show("project") && (
+          <div style={{ padding: "0 8px", overflow: "hidden" }}>
+            <span style={{
+              display: "inline-flex", alignItems: "center", gap: "4px",
+              padding: "2px 7px", borderRadius: "10px", fontSize: "11px",
+              background: `${row.projectColor}22`, color: row.projectColor,
+              border: `1px solid ${row.projectColor}44`,
+              maxWidth: "128px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap",
+            }}>
+              <span style={{ width: "5px", height: "5px", borderRadius: "50%", background: row.projectColor, flexShrink: 0 }} />
+              {row.projectName}
+            </span>
+          </div>
+        )}
 
-        {/* Visibility */}
-        <div style={{ padding: "0 8px", fontSize: "11px", color: "var(--text-muted)", display: "flex", alignItems: "center", gap: "4px" }}>
-          <span>🔒</span>
-          <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>Only me</span>
-        </div>
+        {show("priority") && (
+          <div style={{ padding: "0 8px" }}>
+            {row.task.priority && row.task.priority !== "none"
+              ? <PriorityBadge priority={row.task.priority} />
+              : <span style={{ color: "var(--text-muted)", fontSize: "12px" }}>—</span>}
+          </div>
+        )}
 
         {/* More */}
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "center" }}>
-          {hovered && (
-            <button style={{ background: "none", border: "none", cursor: "pointer", color: "var(--text-muted)", fontSize: "13px", padding: 0 }}>···</button>
-          )}
-        </div>
+        <RowMenu row={row} visible={hovered} onToggle={onToggle} />
       </div>
 
       {/* Subtask rows */}
       {expanded && subtasks.map(sub => (
-        <div key={sub.task.id} style={{
-          display: "grid", gridTemplateColumns: GRID_COLS,
-          alignItems: "center", minHeight: "32px",
-          borderBottom: "1px solid var(--border)",
-          paddingLeft: "28px",
-          opacity: sub.task.status === "completed" ? 0.5 : 1,
-          background: "transparent",
-        }}>
+        <div
+          key={sub.task.id}
+          onClick={() => router.push(taskHref(sub.task.projectId, sub.task.id))}
+          style={{
+            display: "grid", gridTemplateColumns: grid,
+            alignItems: "center", minHeight: "32px",
+            borderBottom: "1px solid var(--border)",
+            paddingLeft: "28px",
+            opacity: sub.task.status === "completed" ? 0.5 : 1,
+            background: "transparent", cursor: "pointer",
+          }}
+        >
           <div />
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "center" }}>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "center" }} onClick={e => e.stopPropagation()}>
             <Checkbox done={sub.task.status === "completed"} onToggle={() => onToggle(sub.task.id, sub.task.status)} />
           </div>
           <div />
@@ -350,47 +472,53 @@ function TaskItem({
               minWidth: 0,
             }}>{sub.task.title}</span>
           </div>
-          <div style={{ padding: "0 8px", fontSize: "11px", color: "var(--text-muted)" }}>
-            {sub.task.dueDate ? format(parseISO(sub.task.dueDate), "MMM d") : ""}
-          </div>
-          <div /><div /><div /><div />
+          {show("dueDate") && (
+            <div style={{ padding: "0 8px", fontSize: "11px", color: "var(--text-muted)" }}>
+              {sub.task.dueDate ? format(parseISO(sub.task.dueDate), "MMM d") : ""}
+            </div>
+          )}
+          {MY_TASK_COLUMNS.filter(c => c.key !== "dueDate" && show(c.key)).map(c => <div key={c.key} />)}
+          <RowMenu row={sub} visible onToggle={onToggle} />
         </div>
       ))}
     </>
   );
 }
 
-// ── Section group ─────────────────────────────────────────────────────────────
+// ── Group ─────────────────────────────────────────────────────────────────────
 
-function SectionGroup({
-  name, rows, subtasksByParent, onToggle,
+function Group({
+  name, rows, subtasksByParent, onToggle, columns, showHeader,
 }: {
   name: string; rows: TaskRow[]; subtasksByParent: Map<string, TaskRow[]>;
-  onToggle: (id: string, status: string) => void;
+  onToggle: (id: string, status: string) => void; columns: MyTaskColumn[]; showHeader: boolean;
 }) {
   const [collapsed, setCollapsed] = useState(false);
   const getSubtasks = (taskId: string) => subtasksByParent.get(taskId) ?? [];
 
   return (
     <div>
-      <div style={{
-        display: "flex", alignItems: "center", gap: "8px",
-        padding: "5px 12px 5px 8px",
-        background: "var(--bg-elevated)",
-        position: "sticky", top: "30px", zIndex: 9,
-        borderBottom: "1px solid var(--border)",
-      }}>
-        <button
-          onClick={() => setCollapsed(c => !c)}
-          style={{ background: "none", border: "none", cursor: "pointer", color: "var(--text-muted)", fontSize: "11px", padding: "0 2px", flexShrink: 0, transform: collapsed ? "rotate(-90deg)" : "rotate(0deg)", transition: "transform 0.1s" }}
-        >▾</button>
-        <span style={{ fontSize: "13px", fontWeight: 600, color: "var(--text-primary)" }}>{name}</span>
-        <span style={{ fontSize: "11px", color: "var(--text-muted)", background: "var(--panel-hover)", padding: "1px 6px", borderRadius: "10px" }}>
-          {rows.filter(r => r.task.status !== "completed").length}
-        </span>
-      </div>
+      {showHeader && (
+        <div style={{
+          display: "flex", alignItems: "center", gap: "8px",
+          padding: "5px 12px 5px 8px",
+          background: "var(--bg-elevated)",
+          position: "sticky", top: "30px", zIndex: 9,
+          borderBottom: "1px solid var(--border)",
+        }}>
+          <button
+            onClick={() => setCollapsed(c => !c)}
+            aria-label={collapsed ? `Expand ${name}` : `Collapse ${name}`}
+            style={{ background: "none", border: "none", cursor: "pointer", color: "var(--text-muted)", fontSize: "11px", padding: "0 2px", flexShrink: 0, transform: collapsed ? "rotate(-90deg)" : "rotate(0deg)", transition: "transform 0.1s" }}
+          >▾</button>
+          <span style={{ fontSize: "13px", fontWeight: 600, color: "var(--text-primary)" }}>{name}</span>
+          <span style={{ fontSize: "11px", color: "var(--text-muted)", background: "var(--panel-hover)", padding: "1px 6px", borderRadius: "10px" }}>
+            {rows.filter(r => r.task.status !== "completed").length}
+          </span>
+        </div>
+      )}
       {!collapsed && rows.map(row => (
-        <TaskItem key={row.task.id} row={row} onToggle={onToggle} subtasks={getSubtasks(row.task.id)} />
+        <TaskItem key={row.task.id} row={row} onToggle={onToggle} subtasks={getSubtasks(row.task.id)} columns={columns} />
       ))}
     </div>
   );
@@ -398,21 +526,69 @@ function SectionGroup({
 
 // ── Main page ─────────────────────────────────────────────────────────────────
 
+const COLUMNS_STORAGE_KEY = "pm.myTasks.columns";
+const GROUP_STORAGE_KEY = "pm.myTasks.group";
+const DEFAULT_COLUMNS: MyTaskColumn[] = ["dueDate", "collaborators", "project", "priority"];
+
 export default function MyTasksPage() {
   const [rows, setRows] = useState<TaskRow[]>([]);
   const [loading, setLoading] = useState(true);
+  const [me, setMe] = useState<{ id: string } | null>(null);
   const [activeTab, setActiveTab] = useState<ViewTab>("list");
   const [sortField, setSortField] = useState<SortField>("default");
   const [sortDir, setSortDir] = useState<"asc" | "desc">("asc");
   const [filters, setFilters] = useState<Filters>({ priorities: [], dueDates: [] });
   const [showFilter, setShowFilter] = useState(false);
   const [showSort, setShowSort] = useState(false);
+  const [showGroup, setShowGroup] = useState(false);
+  const [optionsAt, setOptionsAt] = useState<"toolbar" | "header" | null>(null);
+  const [showSearch, setShowSearch] = useState(false);
+  const [query, setQuery] = useState("");
+  const [showNewTask, setShowNewTask] = useState(false);
+  const [groupMode, setGroupMode] = useState<GroupMode>("section");
+  const [columns, setColumns] = useState<MyTaskColumn[]>(DEFAULT_COLUMNS);
+  const [notice, setNotice] = useState<string | null>(null);
+  const searchRef = useRef<HTMLInputElement>(null);
+
+  const closeSort = useCallback(() => setShowSort(false), []);
+  const closeGroup = useCallback(() => setShowGroup(false), []);
+  const closeOptions = useCallback(() => setOptionsAt(null), []);
+  const sortRef = useOutsideClose(showSort, closeSort);
+  const groupRef = useOutsideClose(showGroup, closeGroup);
+  const optionsRef = useOutsideClose(optionsAt === "toolbar", closeOptions);
+  const headerOptionsRef = useOutsideClose(optionsAt === "header", closeOptions);
+
+  // Remembered per browser: which columns are on, and how the list is grouped.
+  useEffect(() => {
+    try {
+      const c = JSON.parse(localStorage.getItem(COLUMNS_STORAGE_KEY) ?? "null");
+      if (Array.isArray(c)) setColumns(c.filter((k): k is MyTaskColumn => MY_TASK_COLUMNS.some(m => m.key === k)));
+      const g = localStorage.getItem(GROUP_STORAGE_KEY);
+      if (g && GROUP_OPTIONS.some(o => o.value === g)) setGroupMode(g as GroupMode);
+    } catch { /* private mode etc. */ }
+  }, []);
+  const toggleColumn = (c: MyTaskColumn) => {
+    setColumns(prev => {
+      const next = prev.includes(c) ? prev.filter(x => x !== c) : MY_TASK_COLUMNS.map(m => m.key).filter(k => k === c || prev.includes(k));
+      try { localStorage.setItem(COLUMNS_STORAGE_KEY, JSON.stringify(next)); } catch { /* ignore */ }
+      return next;
+    });
+  };
+  const chooseGroup = (g: GroupMode) => {
+    setGroupMode(g);
+    setShowGroup(false);
+    try { localStorage.setItem(GROUP_STORAGE_KEY, g); } catch { /* ignore */ }
+  };
+
+  useEffect(() => {
+    apiFetch("/api/pm/me").then(r => r.ok ? r.json() : null).then(d => { if (d?.id) setMe({ id: d.id }); }).catch(() => {});
+  }, []);
 
   // Open tasks and the last month's completed ones unless asked for all —
   // see lib/pm/completed-scope.ts.
   const [completedScope, setCompletedScope] = useState<CompletedScope>("recent");
   const loadTasks = useCallback(() => {
-    apiFetch(`/api/pm/tasks/my?completed=${completedScope}`)
+    return apiFetch(`/api/pm/tasks/my?completed=${completedScope}`)
       .then(r => r.json())
       .then((d: { tasks: TaskRow[] }) => { setRows(d.tasks ?? []); setLoading(false); })
       .catch(() => setLoading(false));
@@ -420,17 +596,38 @@ export default function MyTasksPage() {
 
   useEffect(() => { loadTasks(); }, [loadTasks]);
 
+  const flash = (msg: string) => { setNotice(msg); setTimeout(() => setNotice(null), 3000); };
+
   const toggleComplete = useCallback(async (taskId: string, status: string) => {
-    if (status === "completed") {
-      await apiFetch(`/api/pm/tasks/${taskId}/reopen`, { method: "POST" });
-    } else {
-      await apiFetch(`/api/pm/tasks/${taskId}/complete`, { method: "POST" });
+    const res = status === "completed"
+      ? await apiFetch(`/api/pm/tasks/${taskId}/reopen`, { method: "POST" })
+      : await apiFetch(`/api/pm/tasks/${taskId}/complete`, { method: "POST" });
+    if (!res.ok) flash("Could not update the task.");
+    loadTasks();
+  }, [loadTasks]);
+
+  /** Board drag: optimistic, rolled back if any request fails. */
+  const moveStatus = useCallback(async (row: TaskRow, to: BoardStatus) => {
+    const from = row.task.status;
+    const steps = statusMoveRequests(row.task.id, from, to);
+    if (steps.length === 0) return;
+    setRows(prev => prev.map(r => r.task.id === row.task.id ? { ...r, task: { ...r.task, status: to } } : r));
+    for (const s of steps) {
+      const res = await apiFetch(s.path, {
+        method: s.method,
+        headers: s.body ? { "Content-Type": "application/json" } : undefined,
+        body: s.body ? JSON.stringify(s.body) : undefined,
+      });
+      if (!res.ok) {
+        setRows(prev => prev.map(r => r.task.id === row.task.id ? { ...r, task: { ...r.task, status: from } } : r));
+        flash("Could not change the task's status.");
+        loadTasks();
+        return;
+      }
     }
     loadTasks();
   }, [loadTasks]);
 
-  // Compute displayed rows: top-level only, filtered, sorted
-  const topLevel = rows.filter(r => !r.task.parentTaskId);
   // Built once per load. Each section used to scan every row for every row
   // it drew — quadratic, and ~95M comparisons for the busiest person's list.
   const subtasksByParent = useMemo(() => {
@@ -443,16 +640,15 @@ export default function MyTasksPage() {
     }
     return m;
   }, [rows]);
-  const filtered = applyFilters(topLevel, filters);
-  const sorted = applySort(filtered, sortField, sortDir);
 
-  // Group by section
-  const grouped = sorted.reduce<Record<string, TaskRow[]>>((acc, row) => {
-    const key = row.sectionName ?? "Recently assigned";
-    if (!acc[key]) acc[key] = [];
-    acc[key]!.push(row);
-    return acc;
-  }, {});
+  // Filters, search and sort apply to every view; the list also hides
+  // subtasks at the top level (they open under their parent).
+  const visibleRows = useMemo(
+    () => applySort(applyFilters(rows, filters).filter(r => matchesSearch(r, query)), sortField, sortDir),
+    [rows, filters, query, sortField, sortDir],
+  );
+  const topLevel = visibleRows.filter(r => !r.task.parentTaskId);
+  const groups = groupRows(topLevel, groupMode);
 
   const viewTabs: { key: ViewTab; label: string }[] = [
     { key: "list", label: "List" },
@@ -480,6 +676,10 @@ export default function MyTasksPage() {
 
   const hasActiveFilter = filters.priorities.length > 0 || filters.dueDates.length > 0;
   const hasActiveSort = sortField !== "default";
+  const hasQuery = query.trim().length > 0;
+  const grid = gridTemplate(columns);
+
+  const loadAllCompleted = () => { setLoading(true); setCompletedScope("all"); setOptionsAt(null); };
 
   return (
     <div style={{ display: "flex", flexDirection: "column", height: "100%", overflow: "hidden" }}>
@@ -488,15 +688,15 @@ export default function MyTasksPage() {
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: "12px" }}>
           <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
             <h1 style={{ fontSize: "20px", fontWeight: 700, color: "var(--text-primary)" }}>My tasks</h1>
-            <span style={{ color: "var(--text-muted)", fontSize: "14px" }}>▾</span>
           </div>
+          {notice && <span role="status" style={{ fontSize: "12px", color: "var(--negative, #bf2434)" }}>{notice}</span>}
         </div>
 
         {/* Tab bar + toolbar */}
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-          <div style={{ display: "flex", gap: "0" }}>
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px", flexWrap: "wrap" }}>
+          <div style={{ display: "flex", gap: "0" }} role="tablist">
             {viewTabs.map(tab => (
-              <button key={tab.key} onClick={() => setActiveTab(tab.key)} style={{
+              <button key={tab.key} role="tab" aria-selected={activeTab === tab.key} onClick={() => setActiveTab(tab.key)} style={{
                 padding: "8px 14px", fontSize: "13px", background: "none", border: "none", cursor: "pointer",
                 color: activeTab === tab.key ? "var(--accent)" : "var(--text-muted)",
                 borderBottom: activeTab === tab.key ? "2px solid var(--accent)" : "2px solid transparent",
@@ -506,19 +706,19 @@ export default function MyTasksPage() {
           </div>
 
           {/* Toolbar */}
-          <div style={{ display: "flex", gap: "4px", paddingBottom: "8px", position: "relative" }}>
-            <button onClick={() => (window.location.href = withBase("/projects"))} style={{ padding: "5px 12px", fontSize: "12px", background: "var(--accent)", color: "white", border: "none", borderRadius: "5px", cursor: "pointer", display: "flex", alignItems: "center", gap: "4px", fontWeight: 500 }}>
+          <div style={{ display: "flex", gap: "4px", paddingBottom: "8px", position: "relative", alignItems: "center" }}>
+            <button onClick={() => setShowNewTask(true)} style={{ padding: "5px 12px", fontSize: "12px", background: "var(--accent)", color: "white", border: "none", borderRadius: "5px", cursor: "pointer", display: "flex", alignItems: "center", gap: "4px", fontWeight: 500 }}>
               <span style={{ fontSize: "14px" }}>+</span> Add task <span style={{ fontSize: "10px", opacity: 0.7 }}>▾</span>
             </button>
             <button onClick={() => setShowFilter(f => !f)} style={tbtn(hasActiveFilter || showFilter)}>
               Filter{hasActiveFilter ? ` (${filters.priorities.length + filters.dueDates.length})` : ""}
             </button>
-            <div style={{ position: "relative" }}>
+            <div style={{ position: "relative" }} ref={sortRef}>
               <button onClick={() => setShowSort(s => !s)} style={tbtn(hasActiveSort)}>
-                Sort{hasActiveSort ? " ▲" : ""}
+                Sort{hasActiveSort ? (sortDir === "asc" ? " ▲" : " ▼") : ""}
               </button>
               {showSort && (
-                <div style={{ position: "absolute", top: "calc(100% + 4px)", right: 0, zIndex: 300, background: "var(--bg-elevated)", border: "1px solid var(--border)", borderRadius: "8px", boxShadow: "0 8px 24px rgba(0,0,0,0.12)", minWidth: "160px", padding: "4px" }}>
+                <div style={{ ...POPOVER, minWidth: "160px" }} role="menu">
                   {SORT_OPT.map(o => (
                     <button key={o.value} onClick={() => {
                       if (sortField === o.value && o.value !== "default") {
@@ -527,12 +727,7 @@ export default function MyTasksPage() {
                         setSortField(o.value); setSortDir("asc");
                       }
                       setShowSort(false);
-                    }} style={{
-                      display: "flex", alignItems: "center", justifyContent: "space-between",
-                      width: "100%", padding: "7px 12px", background: "none", border: "none",
-                      cursor: "pointer", fontSize: "13px", borderRadius: "4px",
-                      color: sortField === o.value ? "var(--accent)" : "var(--text-primary)",
-                    }}>
+                    }} style={{ ...MENU_ITEM, color: sortField === o.value ? "var(--accent)" : "var(--text-primary)" }}>
                       {o.label}
                       {sortField === o.value && o.value !== "default" && (
                         <span style={{ fontSize: "10px" }}>{sortDir === "asc" ? "▲" : "▼"}</span>
@@ -542,15 +737,55 @@ export default function MyTasksPage() {
                 </div>
               )}
             </div>
-            <button style={tbtn()}>Group</button>
-            <button style={tbtn()}>Options</button>
-            <button style={tbtn()}>🔍</button>
+            <div style={{ position: "relative" }} ref={groupRef}>
+              <button onClick={() => setShowGroup(s => !s)} style={tbtn(groupMode !== "section")} aria-haspopup="menu" aria-expanded={showGroup}>
+                Group{groupMode !== "section" ? `: ${GROUP_OPTIONS.find(o => o.value === groupMode)?.label}` : ""}
+              </button>
+              {showGroup && (
+                <div style={{ ...POPOVER, minWidth: "160px" }} role="menu">
+                  <div style={MENU_LABEL}>Group by</div>
+                  {GROUP_OPTIONS.map(o => (
+                    <button key={o.value} role="menuitemradio" aria-checked={groupMode === o.value} onClick={() => chooseGroup(o.value)}
+                      style={{ ...MENU_ITEM, color: groupMode === o.value ? "var(--accent)" : "var(--text-primary)" }}>
+                      {o.label}
+                      {groupMode === o.value && <span style={{ fontSize: "11px" }}>✓</span>}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+            <div style={{ position: "relative" }} ref={optionsRef}>
+              <button onClick={() => setOptionsAt(o => o === "toolbar" ? null : "toolbar")} style={tbtn(optionsAt === "toolbar")} aria-haspopup="menu" aria-expanded={optionsAt === "toolbar"}>
+                Options
+              </button>
+              {optionsAt === "toolbar" && (
+                <ColumnOptions visible={columns} onToggle={toggleColumn} completedScope={completedScope} onLoadAllCompleted={loadAllCompleted} />
+              )}
+            </div>
+            {showSearch ? (
+              <input
+                ref={searchRef}
+                autoFocus
+                value={query}
+                onChange={e => setQuery(e.target.value)}
+                onKeyDown={e => { if (e.key === "Escape") { setQuery(""); setShowSearch(false); } }}
+                onBlur={() => { if (!query.trim()) setShowSearch(false); }}
+                placeholder="Search my tasks…"
+                aria-label="Search my tasks"
+                style={{ padding: "5px 10px", fontSize: "12px", border: "1px solid var(--accent)", borderRadius: "5px", background: "var(--bg)", color: "var(--text-primary)", outline: "none", width: "180px" }}
+              />
+            ) : (
+              <button onClick={() => { setShowSearch(true); setTimeout(() => searchRef.current?.focus(), 0); }} style={tbtn(hasQuery)} aria-label="Search my tasks" title="Search my tasks">🔍</button>
+            )}
+            {hasQuery && showSearch && (
+              <button onClick={() => { setQuery(""); setShowSearch(false); }} aria-label="Clear search" style={{ background: "none", border: "none", cursor: "pointer", color: "var(--text-muted)", fontSize: "15px" }}>×</button>
+            )}
           </div>
         </div>
       </div>
 
       {/* Filter panel */}
-      {showFilter && activeTab === "list" && (
+      {showFilter && activeTab !== "files" && (
         <FilterPanel filters={filters} onFilters={setFilters} onClose={() => setShowFilter(false)} />
       )}
 
@@ -560,7 +795,7 @@ export default function MyTasksPage() {
           <>
             {/* Column headers */}
             <div style={{
-              display: "grid", gridTemplateColumns: GRID_COLS,
+              display: "grid", gridTemplateColumns: grid,
               alignItems: "center", minHeight: "30px",
               borderBottom: "1px solid var(--border)",
               background: "var(--bg-elevated)",
@@ -570,14 +805,14 @@ export default function MyTasksPage() {
               <div />
               <div />
               {[
-                { label: "Name", field: "title" as SortField },
-                { label: "Due date", field: "dueDate" as SortField },
-                { label: "Collaborators" },
-                { label: "Project" },
-                { label: "Task visibility" },
+                { key: "name", label: "Name", field: "title" as SortField },
+                ...MY_TASK_COLUMNS.filter(c => columns.includes(c.key)).map(c => ({
+                  key: c.key, label: c.label,
+                  field: c.key === "dueDate" ? "dueDate" as SortField : c.key === "priority" ? "priority" as SortField : undefined,
+                })),
               ].map(col => (
                 <div
-                  key={col.label}
+                  key={col.key}
                   onClick={col.field ? () => {
                     if (sortField === col.field) setSortDir(d => d === "asc" ? "desc" : "asc");
                     else { setSortField(col.field!); setSortDir("asc"); }
@@ -587,7 +822,7 @@ export default function MyTasksPage() {
                     textTransform: "uppercase", letterSpacing: "0.04em",
                     padding: "0 8px", cursor: col.field ? "pointer" : "default",
                     userSelect: "none", display: "flex", alignItems: "center", gap: "3px",
-                    whiteSpace: "nowrap",
+                    whiteSpace: "nowrap", overflow: "hidden",
                   }}
                 >
                   {col.label}
@@ -596,27 +831,40 @@ export default function MyTasksPage() {
                   )}
                 </div>
               ))}
-              <button style={{ background: "none", border: "none", cursor: "pointer", color: "var(--text-muted)", fontSize: "14px", padding: 0, display: "flex", alignItems: "center", justifyContent: "center" }} title="Add column">+</button>
+              <div style={{ position: "relative", display: "flex", alignItems: "center", justifyContent: "center" }} ref={headerOptionsRef}>
+                <button
+                  onClick={() => setOptionsAt(o => o === "header" ? null : "header")}
+                  style={{ background: "none", border: "none", cursor: "pointer", color: "var(--text-muted)", fontSize: "14px", padding: 0, display: "flex", alignItems: "center", justifyContent: "center" }}
+                  title="Show or hide columns"
+                  aria-label="Show or hide columns"
+                  aria-haspopup="menu"
+                  aria-expanded={optionsAt === "header"}
+                >+</button>
+                {optionsAt === "header" && (
+                  <ColumnOptions visible={columns} onToggle={toggleColumn} completedScope={completedScope} onLoadAllCompleted={loadAllCompleted} />
+                )}
+              </div>
             </div>
 
             {loading ? (
               <div style={{ padding: "32px", color: "var(--text-muted)", textAlign: "center" }}>Loading...</div>
-            ) : Object.keys(grouped).length === 0 ? (
+            ) : groups.length === 0 ? (
               <div style={{ padding: "60px 24px", textAlign: "center", color: "var(--text-muted)" }}>
                 <div style={{ fontSize: "32px", marginBottom: "12px" }}>✓</div>
                 <div style={{ fontSize: "15px", fontWeight: 500, color: "var(--text-primary)", marginBottom: "6px" }}>
-                  {hasActiveFilter ? "No tasks match filters" : "You're all caught up!"}
+                  {hasActiveFilter || hasQuery ? "No tasks match" : "You're all caught up!"}
                 </div>
                 <div style={{ fontSize: "13px" }}>
-                  {hasActiveFilter ? "Try clearing your filters." : "No tasks assigned to you yet."}
+                  {hasActiveFilter || hasQuery ? "Try clearing your filters or search." : "No tasks assigned to you yet."}
                 </div>
               </div>
             ) : (
-              Object.entries(grouped).map(([sectionName, sectionRows]) => (
-                <SectionGroup
-                  key={sectionName} name={sectionName}
-                  rows={sectionRows} subtasksByParent={subtasksByParent}
-                  onToggle={toggleComplete}
+              groups.map(g => (
+                <Group
+                  key={`${groupMode}:${g.key}`} name={g.label}
+                  rows={g.rows} subtasksByParent={subtasksByParent}
+                  onToggle={toggleComplete} columns={columns}
+                  showHeader={groupMode !== "none"}
                 />
               ))
             )}
@@ -624,7 +872,7 @@ export default function MyTasksPage() {
               <div style={{ padding: "12px 24px", display: "flex", alignItems: "center", gap: "10px", fontSize: "12.5px", color: "var(--text-muted)" }}>
                 <span>Showing tasks completed in the last {RECENT_COMPLETED_DAYS} days.</span>
                 <button
-                  onClick={() => { setLoading(true); setCompletedScope("all"); }}
+                  onClick={loadAllCompleted}
                   style={{ padding: "4px 10px", border: "1px solid var(--border)", borderRadius: "6px", background: "var(--bg)", color: "var(--text-secondary)", fontSize: "12.5px", cursor: "pointer" }}
                 >
                   Load all completed tasks
@@ -635,25 +883,31 @@ export default function MyTasksPage() {
         )}
 
         {activeTab === "board" && (
-          <div style={{ padding: "16px", color: "var(--text-muted)", fontSize: "13px" }}>
-            Board view: use the project kanban board for a specific project.
-          </div>
+          loading
+            ? <div style={{ padding: "32px", color: "var(--text-muted)", textAlign: "center" }}>Loading...</div>
+            : <MyTasksBoard rows={visibleRows} onMove={moveStatus} />
         )}
 
         {activeTab === "calendar" && (
-          <div style={{ display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", height: "100%", gap: "12px", color: "var(--text-muted)", padding: "60px" }}>
-            <div style={{ fontSize: "40px" }}>📅</div>
-            <div style={{ fontSize: "15px", fontWeight: 500, color: "var(--text-primary)" }}>Calendar view coming soon</div>
-          </div>
+          loading
+            ? <div style={{ padding: "32px", color: "var(--text-muted)", textAlign: "center" }}>Loading...</div>
+            : <MyTasksCalendar rows={visibleRows} />
         )}
 
-        {activeTab === "files" && (
-          <div style={{ display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", height: "100%", gap: "12px", color: "var(--text-muted)", padding: "60px" }}>
-            <div style={{ fontSize: "40px" }}>📎</div>
-            <div style={{ fontSize: "15px", fontWeight: 500, color: "var(--text-primary)" }}>Files view coming soon</div>
-          </div>
-        )}
+        {activeTab === "files" && <MyTasksFiles query={query} />}
       </div>
+
+      {showNewTask && (
+        <NewTaskModal
+          assigneeId={me?.id}
+          onClose={() => setShowNewTask(false)}
+          onCreated={() => {
+            // Created pre-assigned to me, so it appears in this list.
+            setShowNewTask(false);
+            loadTasks();
+          }}
+        />
+      )}
     </div>
   );
 }

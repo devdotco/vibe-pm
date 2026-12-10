@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { db } from '@/lib/db';
-import { tasks, projects, sections, taskComments, taskAssignees, users } from '@/lib/db/schema';
+import { tasks, projects, sections, taskComments, taskAssignees, taskAttachments, users } from '@/lib/db/schema';
 import { requireUser } from '@/lib/auth/session';
 import { eq, and, isNull, asc, sql, inArray, or, ne, gte } from 'drizzle-orm';
 import { parseCompletedScope, RECENT_COMPLETED_DAYS } from '@/lib/pm/completed-scope';
@@ -68,6 +68,15 @@ export async function GET(req: NextRequest) {
     commentCountMap[r.taskId] = Number(r.cnt);
   }
 
+  // Attachment counts (the 📎 badge on each row)
+  const attachmentCountRows = await db
+    .select({ taskId: taskAttachments.taskId, cnt: sql<string>`count(*)` })
+    .from(taskAttachments)
+    .where(and(inArray(taskAttachments.taskId, taskIds), eq(taskAttachments.orgId, user.orgId)))
+    .groupBy(taskAttachments.taskId);
+  const attachmentCountMap: Record<string, number> = {};
+  for (const r of attachmentCountRows) attachmentCountMap[r.taskId] = Number(r.cnt);
+
   // Subtask counts
   const subtaskCountRows = await db
     .select({
@@ -112,6 +121,7 @@ export async function GET(req: NextRequest) {
     sectionName: r.sectionName,
     commentCount: commentCountMap[r.task.id] ?? 0,
     subtaskCount: subtaskCountMap[r.task.id] ?? 0,
+    attachmentCount: attachmentCountMap[r.task.id] ?? 0,
     assignees: assigneesMap[r.task.id] ?? [],
   }));
 
