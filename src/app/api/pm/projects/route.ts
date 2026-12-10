@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { db } from '@/lib/db';
 import { projects, projectMembers, projectSettings, sections, teams } from '@/lib/db/schema';
 import { requireUser } from '@/lib/auth/session';
-import { eq, and, or, ne } from 'drizzle-orm';
+import { eq, and, ne } from 'drizzle-orm';
 import { validate, CreateProjectSchema } from '@/lib/validate';
 import { rateLimit } from '@/lib/rate-limit';
 
@@ -14,8 +14,11 @@ const DEFAULT_SECTIONS = [
   { name: 'Done', position: 5000 },
 ];
 
-export async function GET() {
+export async function GET(req: NextRequest) {
   const user = await requireUser();
+  // ?status=archived lists the archived ones instead, for the Archived tab
+  // on /projects (where they can be restored).
+  const archived = req.nextUrl.searchParams.get('status') === 'archived';
   // The membership row's own orgId matching the caller isn't enough on its
   // own: POST .../members used to let anyone insert a membership row (with
   // their own orgId) pointing at ANY project id, including one in another
@@ -26,7 +29,7 @@ export async function GET() {
     .select({ project: projects })
     .from(projectMembers)
     .innerJoin(projects, and(eq(projectMembers.projectId, projects.id), eq(projects.orgId, user.orgId)))
-    .where(and(eq(projectMembers.userId, user.id), eq(projectMembers.orgId, user.orgId), ne(projects.status, 'archived')));
+    .where(and(eq(projectMembers.userId, user.id), eq(projectMembers.orgId, user.orgId), archived ? eq(projects.status, 'archived') : ne(projects.status, 'archived')));
   return NextResponse.json({ projects: rows.map(r => r.project) }, {
     headers: { 'Cache-Control': 'no-store' },
   });

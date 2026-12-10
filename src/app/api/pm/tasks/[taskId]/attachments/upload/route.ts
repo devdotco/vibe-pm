@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { db } from "@/lib/db";
 import { taskAttachments, tasks } from "@/lib/db/schema";
 import { requireUser } from "@/lib/auth/session";
+import { requireTaskWriteForTask } from "@/lib/pm/access";
 import { logActivity } from "@/lib/activity";
 import { eq, and, isNull } from "drizzle-orm";
 import { newStorageKey, safeFilename, storage } from "@/lib/storage";
@@ -14,6 +15,8 @@ export async function POST(
 ) {
   const user = await requireUser();
   const { taskId } = await params;
+  const denied = await requireTaskWriteForTask(user, taskId);
+  if (denied) return denied;
 
   const [task] = await db
     .select()
