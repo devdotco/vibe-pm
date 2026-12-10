@@ -20,6 +20,8 @@ export interface WebhookPayload {
   status?: string;
   priority?: string;
   comment?: string;
+  /** Free text, e.g. which automation posted this. */
+  message?: string;
 }
 
 export async function fireProjectWebhooks(
@@ -27,7 +29,7 @@ export async function fireProjectWebhooks(
   projectId: string,
   event: WebhookEvent,
   payload: WebhookPayload
-): Promise<void> {
+): Promise<number> {
   // Scoped to the caller's org, not just the projectId. Without this, a
   // channel link planted on another tenant's project id (see the
   // channel-links POST fix) would still fire — the projectId alone doesn't
@@ -37,7 +39,7 @@ export async function fireProjectWebhooks(
     .from(projectChannelLinks)
     .where(and(eq(projectChannelLinks.projectId, projectId), eq(projectChannelLinks.orgId, orgId)));
 
-  if (links.length === 0) return;
+  if (links.length === 0) return 0;
 
   const body = JSON.stringify({ event, payload, ts: Date.now() });
   const sig = WEBHOOK_SECRET
@@ -56,6 +58,7 @@ export async function fireProjectWebhooks(
       }).catch(() => {})
     )
   );
+  return links.length;
 }
 
 /**

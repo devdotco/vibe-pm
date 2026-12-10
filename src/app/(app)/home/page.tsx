@@ -1,8 +1,9 @@
 import { db } from "@/lib/db";
 import { tasks, projects, projectMembers, users } from "@/lib/db/schema";
 import { requireUser } from "@/lib/auth/session";
-import { eq, and, isNull, ne, lt, gte, lte, desc, asc, inArray, sql } from "drizzle-orm";
+import { eq, and, isNull, ne, gte, lte, desc, asc, inArray, sql } from "drizzle-orm";
 import { HomeDashboardClient } from "./home-dashboard-client";
+import { assignedTo, assigneeWorkload } from "@/lib/pm/assignees";
 
 export type TaskCard = {
   id: string;
@@ -59,7 +60,8 @@ export default async function HomePage() {
     .innerJoin(projects, eq(tasks.projectId, projects.id))
     .where(
       and(
-        eq(tasks.assigneeId, user.id),
+        // Assigned on either side of the record — see lib/pm/assignees.
+        assignedTo(user.id, user.orgId),
         eq(tasks.orgId, user.orgId),
         isNull(tasks.deletedAt),
         ne(tasks.status, "completed")
@@ -92,7 +94,7 @@ export default async function HomePage() {
     .innerJoin(projects, eq(tasks.projectId, projects.id))
     .where(
       and(
-        eq(tasks.assigneeId, user.id),
+        assignedTo(user.id, user.orgId),
         eq(tasks.orgId, user.orgId),
         isNull(tasks.deletedAt),
         eq(tasks.status, "completed")
@@ -181,84 +183,22 @@ export default async function HomePage() {
       const collabUsers = await db
         .select({ id: users.id, name: users.name, email: users.email })
         .from(users)
-        .where(inArray(users.id, collabIds));
+        .where(and(inArray(users.id, collabIds), eq(users.orgId, user.orgId)));
 
-      // Overdue counts
-      const overdueRows = await db
-        .select({
-          assigneeId: tasks.assigneeId,
-          cnt: sql<string>`count(*)`,
-        })
-        .from(tasks)
-        .where(
-          and(
-            inArray(tasks.assigneeId, collabIds),
-            lt(tasks.dueDate, todayStr),
-            ne(tasks.status, "completed"),
-            isNull(tasks.deletedAt),
-            eq(tasks.orgId, user.orgId)
-          )
-        )
-        .groupBy(tasks.assigneeId);
-
-      // Completed this week
-      const completedWeekRows = await db
-        .select({
-          assigneeId: tasks.assigneeId,
-          cnt: sql<string>`count(*)`,
-        })
-        .from(tasks)
-        .where(
-          and(
-            inArray(tasks.assigneeId, collabIds),
-            eq(tasks.status, "completed"),
-            gte(tasks.completedAt, weekAgoDate),
-            isNull(tasks.deletedAt),
-            eq(tasks.orgId, user.orgId)
-          )
-        )
-        .groupBy(tasks.assigneeId);
-
-      // Upcoming (next 7 days)
-      const upcomingRows = await db
-        .select({
-          assigneeId: tasks.assigneeId,
-          cnt: sql<string>`count(*)`,
-        })
-        .from(tasks)
-        .where(
-          and(
-            inArray(tasks.assigneeId, collabIds),
-            gte(tasks.dueDate, todayStr),
-            lte(tasks.dueDate, weekAheadStr),
-            ne(tasks.status, "completed"),
-            isNull(tasks.deletedAt),
-            eq(tasks.orgId, user.orgId)
-          )
-        )
-        .groupBy(tasks.assigneeId);
-
-      const overdueMap: Record<string, number> = {};
-      for (const r of overdueRows) {
-        if (r.assigneeId) overdueMap[r.assigneeId] = Number(r.cnt);
-      }
-      const completedMap: Record<string, number> = {};
-      for (const r of completedWeekRows) {
-        if (r.assigneeId) completedMap[r.assigneeId] = Number(r.cnt);
-      }
-      const upcomingMap: Record<string, number> = {};
-      for (const r of upcomingRows) {
-        if (r.assigneeId) upcomingMap[r.assigneeId] = Number(r.cnt);
-      }
+      // Counts over both assignee tables, so a task assigned in the panel
+      // (task_assignees only, before the sync) still counts.
+      const workload = await assigneeWorkload(user.orgId, collabIds, {
+        today: todayStr, weekAgo: weekAgoDate, weekAhead: weekAheadStr,
+      });
 
       for (const u of collabUsers) {
         collaborators.push({
           id: u.id,
           name: u.name,
           email: u.email,
-          overdue: overdueMap[u.id] ?? 0,
-          completedThisWeek: completedMap[u.id] ?? 0,
-          upcoming: upcomingMap[u.id] ?? 0,
+          overdue: workload.get(u.id)?.overdue ?? 0,
+          completedThisWeek: workload.get(u.id)?.completedThisWeek ?? 0,
+          upcoming: workload.get(u.id)?.upcoming ?? 0,
         });
       }
     }

@@ -1,6 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { db } from '@/lib/db';
-import { tasks, sections, projects, users } from '@/lib/db/schema';
+import { tasks, sections, projects, users, taskAssignees, type Automation } from '@/lib/db/schema';
+import { requireTaskWrite } from '@/lib/pm/access';
+import { loadAutomations } from '@/lib/pm/automations';
+import { statusPatch } from '@/lib/pm/task-status';
+import { onTaskCreated } from '@/lib/pm/task-events';
 import { requireUser } from '@/lib/auth/session';
 import { autoAttachFormsBulk } from '@/lib/forms/service';
 import { eq, and, isNull } from 'drizzle-orm';
@@ -41,6 +45,8 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ pro
   const [proj] = await db.select({ id: projects.id }).from(projects)
     .where(and(eq(projects.id, projectId), eq(projects.orgId, user.orgId)));
   if (!proj) return NextResponse.json({ error: 'Project not found' }, { status: 404 });
+  const denied = await requireTaskWrite(user, projectId);
+  if (denied) return denied;
 
   const formData = await req.formData();
   const file = formData.get('file') as File | null;
@@ -61,8 +67,10 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ pro
   // Pre-cache: section name→id map
   const sectionCache = new Map<string, string>();
 
+  // is_archived is NOT NULL boolean, so the old `isNull(is_archived)` never
+  // matched a single row: every import created a second "To Do", "Done"…
   const existingSections = await db.select({ id: sections.id, name: sections.name }).from(sections)
-    .where(and(eq(sections.projectId, projectId), isNull(sections.isArchived as never)));
+    .where(and(eq(sections.projectId, projectId), eq(sections.orgId, user.orgId), eq(sections.isArchived, false)));
   for (const s of existingSections) sectionCache.set(s.name.toLowerCase(), s.id);
 
   // Fetch last position
@@ -115,6 +123,7 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ pro
 
     posBase = positionBetween(posBase, null);
 
+    const status = (row.status || 'not_started') as string;
     toInsert.push({
       projectId,
       sectionId,
@@ -122,7 +131,9 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ pro
       title: row.title,
       description: row.description || null,
       priority: (row.priority || 'none') as typeof tasks.$inferInsert['priority'],
-      status: (row.status || 'not_started') as typeof tasks.$inferInsert['status'],
+      // A row imported as completed is completed now — with a timestamp, or
+      // "completed in the last N days" and the stats never see it.
+      ...statusPatch(status, 'not_started', user.id),
       assigneeId,
       dueDate: row.due_date || null,
       labels,
@@ -133,15 +144,30 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ pro
   }
 
   let imported = 0;
+  let rules: Automation[] | undefined;
   if (toInsert.length > 0) {
     // Insert in batches of 100
     for (let i = 0; i < toInsert.length; i += 100) {
       const batch = toInsert.slice(i, i + 100);
-      const created = await db.insert(tasks).values(batch)
-        .returning({ id: tasks.id, projectId: tasks.projectId, createdBy: tasks.createdBy });
+      const created = await db.transaction(async (tx) => {
+        const created = await tx.insert(tasks).values(batch).returning();
+        // Both sides of the assignee record — see lib/pm/assignees.
+        const rows = created.filter((t) => t.assigneeId)
+          .map((t) => ({ taskId: t.id, orgId: user.orgId, userId: t.assigneeId!, assignedBy: user.id }));
+        if (rows.length) await tx.insert(taskAssignees).values(rows).onConflictDoNothing();
+        return created;
+      });
       // Imported rows are tasks like any other, so a form set to auto-attach
       // in this project attaches to them too.
       await autoAttachFormsBulk(user.orgId, created);
+      // …and the project's "task created" rules and notifications run for them.
+      // Rules are loaded once; with none configured this is one query.
+      if (rules === undefined) rules = await loadAutomations(user.orgId, projectId);
+      for (const t of created) {
+        if (rules.length || (t.assigneeId && t.assigneeId !== user.id)) {
+          await onTaskCreated(t, { actorId: user.id, actorName: user.name }, t.assigneeId ? [t.assigneeId] : [], rules);
+        }
+      }
       imported += batch.length;
     }
   }

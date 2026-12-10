@@ -19,12 +19,14 @@ export function validate<T>(schema: ZodSchema<T>, data: unknown):
 export const CreateTaskSchema = z.object({
   title: z.string().min(1).max(500),
   projectId: z.string().uuid(),
-  sectionId: z.string().uuid().optional(),
+  // null = "no section" (the list's and board's "(No section)" group); omitted =
+  // let the server choose — see resolveCreateSectionId in lib/pm/sections.
+  sectionId: z.string().uuid().nullable().optional(),
   description: z.string().max(50_000).optional(),
   status: z.enum(['not_started', 'in_progress', 'completed', 'blocked']).default('not_started'),
   priority: z.enum(['none', 'low', 'medium', 'high', 'urgent']).default('none'),
-  assigneeId: z.string().uuid().optional(),
-  dueDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+  assigneeId: z.string().uuid().nullable().optional(),
+  dueDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullable().optional(),
   dueTime: z.string().regex(/^\d{2}:\d{2}$/).optional(),
   startDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
   labels: z.array(z.string().max(50)).max(10).default([]),
@@ -61,13 +63,16 @@ export const UpdateTaskSchema = z.object({
   isMilestone: z.boolean(),
 }).partial();
 
+/** Every view the project page has a tab for. */
+export const PROJECT_VIEWS = ['list', 'board', 'calendar', 'timeline', 'milestones'] as const;
+
 export const CreateProjectSchema = z.object({
   name: z.string().min(1).max(200),
   description: z.string().max(5_000).optional(),
   teamId: z.string().uuid().optional(),
   color: z.string().regex(/^#[0-9a-fA-F]{6}$/).default('#2563eb'),
   icon: z.string().max(10).optional(),
-  defaultView: z.enum(['list', 'board', 'calendar', 'timeline']).default('list'),
+  defaultView: z.enum(PROJECT_VIEWS).default('list'),
   isPublic: z.boolean().default(false),
   dueDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
 });
@@ -97,7 +102,7 @@ export const UpdateProjectSchema = z.object({
   description: z.string().max(5_000).nullable(),
   color: z.string().regex(/^#[0-9a-fA-F]{6}$/),
   icon: z.string().max(10).nullable(),
-  defaultView: z.enum(['list', 'board', 'calendar', 'timeline']),
+  defaultView: z.enum(PROJECT_VIEWS),
   isPublic: z.boolean(),
   teamId: z.string().uuid().nullable(),
   startDate: isoDate.nullable(),
@@ -132,6 +137,10 @@ export const UpdateTeamSchema = z.object({
 export const UpdateProjectSettingsSchema = z.object({
   messagingChannelId: z.string().max(200).nullable(),
   notifyOn: z.array(z.string().max(50)).max(20),
+  // Project-level custom field columns; each task keeps its values in
+  // tasks.custom_fields under the same name.
+  customFields: z.array(z.string().trim().min(1).max(100)).max(30)
+    .transform((names) => [...new Set(names)]),
 }).partial();
 
 export const UpdateAutomationSchema = z.object({
