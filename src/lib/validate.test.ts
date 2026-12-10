@@ -3,6 +3,7 @@ import {
   UpdateTaskSchema,
   UpdateProjectSchema,
   UpdateGoalSchema,
+  CreateGoalSchema,
   UpdateMilestoneSchema,
   UpdateTeamSchema,
   UpdateAutomationSchema,
@@ -98,5 +99,41 @@ describe("PATCH allow-list schemas strip fields outside the allow-list", () => {
   it("rejects an invalid status value rather than silently coercing it", () => {
     const result = UpdateProjectSchema.safeParse({ status: "not-a-real-status" });
     expect(result.success).toBe(false);
+  });
+});
+
+describe("goal progress types: the Goals screen and the API agree", () => {
+  it("accepts every choice the Update Progress form sends", () => {
+    for (const progressType of ["percent", "numeric", "currency"]) {
+      const r = UpdateGoalSchema.safeParse({ progressType, progressValue: "40", targetValue: "100", status: "on_track" });
+      expect(r.success).toBe(true);
+      if (r.success) expect(r.data.progressType).toBe(progressType);
+    }
+  });
+
+  it("keeps older rows valid: number becomes numeric, boolean is still accepted", () => {
+    const n = UpdateGoalSchema.safeParse({ progressType: "number" });
+    expect(n.success && n.data.progressType).toBe("numeric");
+    const b = UpdateGoalSchema.safeParse({ progressType: "boolean" });
+    expect(b.success && b.data.progressType).toBe("boolean");
+  });
+
+  it("refuses unknown types and blank numbers instead of letting Postgres 500", () => {
+    expect(UpdateGoalSchema.safeParse({ progressType: "euros" }).success).toBe(false);
+    expect(UpdateGoalSchema.safeParse({ progressValue: "" }).success).toBe(false);
+    expect(UpdateGoalSchema.safeParse({ targetValue: "abc" }).success).toBe(false);
+    const ok = UpdateGoalSchema.safeParse({ progressValue: 12.5 });
+    expect(ok.success && ok.data.progressValue).toBe("12.5");
+  });
+
+  it("CreateGoalSchema defaults to percent of 100 and strips orgId/ownerId", () => {
+    const r = CreateGoalSchema.safeParse({ title: "Reach 1M ARR", progressType: "currency", targetValue: "1000000", orgId: "x", ownerId: "y" });
+    expect(r.success).toBe(true);
+    if (r.success) {
+      expect(r.data).toEqual({ title: "Reach 1M ARR", progressType: "currency", targetValue: "1000000" });
+    }
+    const d = CreateGoalSchema.safeParse({ title: "G" });
+    expect(d.success && d.data).toEqual({ title: "G", progressType: "percent", targetValue: "100" });
+    expect(CreateGoalSchema.safeParse({ title: "  " }).success).toBe(false);
   });
 });

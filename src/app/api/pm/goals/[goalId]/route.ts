@@ -39,6 +39,8 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ go
 export async function DELETE(_req: NextRequest, { params }: { params: Promise<{ goalId: string }> }) {
   const user = await requireUser();
   const { goalId } = await params;
-  await db.delete(goals).where(and(eq(goals.id, goalId), eq(goals.orgId, user.orgId)));
+  const deleted = await db.delete(goals).where(and(eq(goals.id, goalId), eq(goals.orgId, user.orgId)))
+    .returning({ id: goals.id });
+  if (deleted.length === 0) return NextResponse.json({ error: 'Not found' }, { status: 404 });
   return NextResponse.json({ success: true });
 }

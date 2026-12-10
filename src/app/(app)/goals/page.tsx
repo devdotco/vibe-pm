@@ -26,14 +26,27 @@ const PROGRESS_TYPE_LABELS: Record<string, string> = {
   currency: "Currency ($)",
 };
 
+/** `number` is the API's old name for numeric; older rows may still hold it. */
+function normaliseType(type: string): string {
+  return type === "number" ? "numeric" : type;
+}
+
 function formatProgress(value: string, target: string, type: string) {
   const v = Number(value);
   const t = Number(target);
-  switch (type) {
+  switch (normaliseType(type)) {
     case "currency": return `$${v.toLocaleString()} / $${t.toLocaleString()}`;
     case "percent": return `${v}% / ${t}%`;
-    default: return `${v} / ${t}`;
+    case "boolean": return v >= t && t > 0 ? "Done" : "Not done";
+    default: return `${v.toLocaleString()} / ${t.toLocaleString()}`;
   }
+}
+
+function progressPct(goal: Pick<Goal, "progressValue" | "targetValue">): number {
+  const v = Number(goal.progressValue);
+  const t = Number(goal.targetValue);
+  if (!(t > 0) || !Number.isFinite(v)) return 0;
+  return Math.max(0, Math.min(100, Math.round((v / t) * 100)));
 }
 
 export default function GoalsPage() {
@@ -59,16 +72,30 @@ export default function GoalsPage() {
     });
   }, []);
 
-  const updateGoal = async (goalId: string, patch: Partial<Goal>) => {
+  /** Resolves to an error message, or null on success. */
+  const updateGoal = async (goalId: string, patch: Partial<Goal>): Promise<string | null> => {
     const res = await apiFetch(`/api/pm/goals/${goalId}`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(patch),
     });
-    const d = await res.json();
-    if (d.goal) {
+    const d = await res.json().catch(() => ({}));
+    if (res.ok && d.goal) {
       setGoals(prev => prev.map(g => g.id === goalId ? d.goal : g));
       setEditingId(null);
+      return null;
+    }
+    return d.error ?? "Could not save the goal.";
+  };
+
+  const deleteGoal = async (goal: Goal) => {
+    if (!window.confirm(`Delete the goal "${goal.title}"? This also removes its project links and can't be undone.`)) return;
+    const res = await apiFetch(`/api/pm/goals/${goal.id}`, { method: "DELETE" });
+    if (res.ok) {
+      setGoals(prev => prev.filter(g => g.id !== goal.id));
+      if (editingId === goal.id) setEditingId(null);
+    } else {
+      window.alert("Could not delete the goal.");
     }
   };
 
@@ -125,9 +152,7 @@ export default function GoalsPage() {
           </div>
         )}
         {goals.map(goal => {
-          const pct = Number(goal.targetValue) > 0
-            ? Math.min(100, Math.round((Number(goal.progressValue) / Number(goal.targetValue)) * 100))
-            : 0;
+          const pct = progressPct(goal);
           const statusCfg = STATUS_CONFIG[goal.status] ?? STATUS_CONFIG.on_track!;
           const isEditing = editingId === goal.id;
           const linksExpanded = expandedLinks.has(goal.id);
@@ -162,16 +187,33 @@ export default function GoalsPage() {
                   >
                     {isEditing ? "Cancel" : "Update"}
                   </button>
+                  <button
+                    onClick={() => deleteGoal(goal)}
+                    title="Delete goal"
+                    style={{ padding: "3px 10px", border: "1px solid var(--border)", borderRadius: "4px", background: "transparent", color: "var(--negative, #bf2434)", fontSize: "12px", cursor: "pointer" }}
+                  >
+                    Delete
+                  </button>
                 </div>
               </div>
 
-              {/* Progress bar */}
+              {/* Progress bar: value / target, and the share of the target reached */}
               <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
-                <div style={{ flex: 1, height: "6px", background: "var(--border)", borderRadius: "3px", overflow: "hidden" }}>
-                  <div style={{ width: `${pct}%`, height: "100%", background: "var(--accent)", borderRadius: "3px", transition: "width 0.3s" }} />
+                <div
+                  role="progressbar"
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  aria-valuenow={pct}
+                  aria-label={`${goal.title} progress`}
+                  style={{ flex: 1, height: "8px", background: "var(--border)", borderRadius: "4px", overflow: "hidden" }}
+                >
+                  <div style={{ width: `${pct}%`, height: "100%", background: goal.status === "completed" ? "var(--positive)" : statusCfg.color === "var(--negative)" ? "var(--negative)" : "var(--accent)", borderRadius: "4px", transition: "width 0.3s" }} />
                 </div>
-                <span style={{ fontSize: "12px", color: "var(--text-muted)", flexShrink: 0 }}>
+                <span style={{ fontSize: "12px", color: "var(--text-secondary)", flexShrink: 0, fontVariantNumeric: "tabular-nums" }}>
                   {formatProgress(goal.progressValue, goal.targetValue, goal.progressType)}
+                </span>
+                <span style={{ fontSize: "12px", fontWeight: 600, color: "var(--text-primary)", flexShrink: 0, minWidth: "36px", textAlign: "right", fontVariantNumeric: "tabular-nums" }}>
+                  {pct}%
                 </span>
               </div>
 
@@ -282,17 +324,21 @@ function LinkedProjectsPanel({
 
 // ── Inline progress edit form ─────────────────────────────────────────────────
 
-function ProgressEditForm({ goal, onSave, onCancel }: { goal: Goal; onSave: (patch: Partial<Goal>) => void; onCancel: () => void }) {
+function ProgressEditForm({ goal, onSave, onCancel }: { goal: Goal; onSave: (patch: Partial<Goal>) => Promise<string | null>; onCancel: () => void }) {
   const [progressValue, setProgressValue] = useState(goal.progressValue);
   const [targetValue, setTargetValue] = useState(goal.targetValue);
-  const [progressType, setProgressType] = useState(goal.progressType);
+  const [progressType, setProgressType] = useState(normaliseType(goal.progressType));
   const [status, setStatus] = useState(goal.status);
   const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
     setSaving(true);
-    onSave({ progressValue, targetValue, progressType, status });
+    setError(null);
+    const err = await onSave({ progressValue, targetValue, progressType, status });
+    setSaving(false);
+    if (err) setError(err);
   };
 
   const inputStyle = { padding: "7px 10px", border: "1px solid var(--border)", borderRadius: "6px", fontSize: "14px", background: "var(--bg)", color: "var(--text-primary)", outline: "none", width: "100%" };
@@ -315,6 +361,8 @@ function ProgressEditForm({ goal, onSave, onCancel }: { goal: Goal; onSave: (pat
             <option value="percent">Percentage (%)</option>
             <option value="numeric">Numeric</option>
             <option value="currency">Currency ($)</option>
+            {/* Older goals may be yes/no; keep that choice for them only. */}
+            {goal.progressType === "boolean" && <option value="boolean">Done / not done</option>}
           </select>
         </div>
       </div>
@@ -327,6 +375,7 @@ function ProgressEditForm({ goal, onSave, onCancel }: { goal: Goal; onSave: (pat
           <option value="completed">Completed</option>
         </select>
       </div>
+      {error && <div style={{ color: "var(--negative, #bf2434)", fontSize: "12px", marginBottom: "10px" }}>{error}</div>}
       <div style={{ display: "flex", gap: "8px", justifyContent: "flex-end" }}>
         <button type="button" onClick={onCancel} style={{ padding: "7px 14px", border: "1px solid var(--border)", borderRadius: "6px", background: "transparent", color: "var(--text-secondary)", fontSize: "13px", cursor: "pointer" }}>Cancel</button>
         <button type="submit" disabled={saving} style={{ padding: "7px 14px", background: "var(--accent)", color: "white", border: "none", borderRadius: "6px", fontSize: "13px", cursor: "pointer", opacity: saving ? 0.6 : 1 }}>

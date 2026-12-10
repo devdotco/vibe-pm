@@ -105,17 +105,42 @@ export const UpdateProjectSchema = z.object({
   status: z.enum(['active', 'on_hold', 'completed', 'archived']),
 }).partial();
 
+/**
+ * How a goal's progress is measured. The Goals screen offers Percentage,
+ * Numeric and Currency (`percent` / `numeric` / `currency`). Rows written
+ * before the screen and API agreed may hold `number` (the API's old name for
+ * numeric — normalised to `numeric` on the way in) or `boolean` (still
+ * accepted so those rows can be saved without changing type).
+ */
+export const GoalProgressTypeSchema = z
+  .enum(['percent', 'numeric', 'currency', 'boolean', 'number'])
+  .transform((v) => (v === 'number' ? 'numeric' : v));
+
+// The column is Postgres `numeric`, which drizzle types as string. Blank or
+// non-numeric input would be a 500 from Postgres, so it is refused here.
+const goalNumber = z.union([z.string(), z.number()])
+  .transform(String)
+  .refine((v) => v.trim() !== '' && Number.isFinite(Number(v)), 'Must be a number');
+
 export const UpdateGoalSchema = z.object({
   title: z.string().min(1).max(200),
   description: z.string().max(5_000).nullable(),
   dueDate: isoDate.nullable(),
   teamId: z.string().uuid().nullable(),
   status: z.enum(['on_track', 'at_risk', 'off_track', 'completed']),
-  progressType: z.enum(['percent', 'number', 'boolean']),
-  // The column is Postgres `numeric`, which drizzle types as string.
-  progressValue: z.union([z.string(), z.number()]).transform(String),
-  targetValue: z.union([z.string(), z.number()]).transform(String),
+  progressType: GoalProgressTypeSchema,
+  progressValue: goalNumber,
+  targetValue: goalNumber,
 }).partial();
+
+export const CreateGoalSchema = z.object({
+  title: z.string().trim().min(1).max(200),
+  description: z.string().max(5_000).optional(),
+  dueDate: isoDate.optional(),
+  teamId: z.string().uuid().optional(),
+  progressType: GoalProgressTypeSchema.default('percent'),
+  targetValue: goalNumber.default('100'),
+});
 
 export const UpdateMilestoneSchema = z.object({
   title: z.string().min(1).max(200),
