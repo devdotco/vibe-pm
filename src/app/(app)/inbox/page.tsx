@@ -13,13 +13,14 @@ interface Notification {
 const TYPE_ICONS: Record<string, string> = {
   "task.created": "✓", "task.completed": "✅", "task.overdue": "⚠️",
   "task.assigned": "👤", "milestone.reached": "🏆", "comment.reaction": "👍",
-  "comment.mention": "@", default: "🔔",
+  "comment.mention": "@", "automation.notify": "⚡", default: "🔔",
 };
 const TYPE_LABELS: Record<string, string> = {
   "task.created": "A task was created", "task.completed": "A task was completed",
   "task.overdue": "A task is overdue", "task.assigned": "You were assigned a task",
   "milestone.reached": "A milestone was reached", "comment.reaction": "Someone liked your comment",
   "comment.mention": "You were mentioned in a comment",
+  "automation.notify": "An automation rule ran",
 };
 
 export default function InboxPage() {
@@ -47,6 +48,7 @@ export default function InboxPage() {
   const handleClick = async (n: Notification) => {
     if (!n.isRead) await markRead(n.id);
     if (n.taskId) router.push(`/tasks/${n.taskId}`);
+    else if (n.projectId) router.push(n.type === "milestone.reached" ? `/projects/${n.projectId}?view=milestones` : `/projects/${n.projectId}`);
   };
 
   if (loading) return <div style={{ padding: "32px", color: "var(--text-muted)" }}>Loading...</div>;
@@ -82,7 +84,7 @@ export default function InboxPage() {
                   display: "flex", alignItems: "center", gap: "12px", padding: "12px 16px",
                   borderBottom: i < items.length - 1 ? "1px solid var(--border)" : "none",
                   background: n.isRead ? "transparent" : "var(--accent-subtle)",
-                  cursor: n.taskId ? "pointer" : "default",
+                  cursor: n.taskId || n.projectId ? "pointer" : "default",
                 }}>
                   <span style={{
                     fontSize: n.type === "comment.mention" ? "14px" : "18px",
@@ -104,7 +106,7 @@ export default function InboxPage() {
                       </div>
                     )}
                     {!n.taskTitle && n.projectId && (
-                      <div style={{ fontSize: "12px", color: "var(--text-muted)" }}>Project activity</div>
+                      <div style={{ fontSize: "12px", color: "var(--accent)" }}>{n.type === "milestone.reached" ? "View milestones" : "Open project"}</div>
                     )}
                   </div>
                   <span style={{ fontSize: "12px", color: "var(--text-muted)", flexShrink: 0 }}>

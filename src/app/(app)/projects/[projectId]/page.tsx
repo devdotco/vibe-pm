@@ -8,7 +8,7 @@ import { getPusherClient } from "@/lib/pusher/client";
 import type { CompletedScope } from "@/lib/pm/completed-scope";
 import { apiFetch, withBase } from "@/lib/base-path";
 
-interface Project { id: string; name: string; color: string; status: string; description: string | null; orgId: string; }
+interface Project { id: string; name: string; color: string; status: string; description: string | null; orgId: string; defaultView?: string | null; isPublic?: boolean; }
 interface Section { id: string; name: string; position: number; color?: string | null; }
 interface Task {
   id: string; title: string; status: string; priority: string; dueDate: string | null;
@@ -22,13 +22,16 @@ const PRIORITY_COLORS: Record<string, string> = {
   urgent: "#ef4444", high: "#f97316", medium: "#eab308", low: "#22c55e", none: "#6b7280",
 };
 
+const VIEWS = ["list", "board", "calendar", "timeline", "milestones"];
+
 export default function ProjectPage({ params }: { params: Promise<{ projectId: string }> }) {
   const { projectId } = use(params);
   const searchParams = useSearchParams();
   const router = useRouter();
-  const view = searchParams.get("view") ?? "list";
   const selectedTaskId = searchParams.get("task");
   const [project, setProject] = useState<Project | null>(null);
+  // No ?view= → the project's own default view (Settings › General), not always List.
+  const view = searchParams.get("view") ?? (VIEWS.includes(project?.defaultView ?? "") ? project!.defaultView! : "list");
   const [sections, setSections] = useState<Section[]>([]);
   const [tasks, setTasks] = useState<Task[]>([]);
 
@@ -221,7 +224,6 @@ export default function ProjectPage({ params }: { params: Promise<{ projectId: s
     </div>
   );
 
-  const VIEWS = ["list", "board", "calendar", "timeline", "milestones"];
 
   return (
     <div style={{ display: "flex", flexDirection: "column", height: "100%", overflow: "hidden" }}>

@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { db } from '@/lib/db';
 import { tasks, projects, projectMembers, sections } from '@/lib/db/schema';
 import { requireUser } from '@/lib/auth/session';
+import { requireTaskWrite, requireTaskWriteForTask } from '@/lib/pm/access';
 import { logActivity } from '@/lib/activity';
 import { pusherServer, projectChannel } from '@/lib/pusher/server';
 import { eq, and, isNull, asc } from 'drizzle-orm';
@@ -9,6 +10,8 @@ import { eq, and, isNull, asc } from 'drizzle-orm';
 export async function POST(req: NextRequest, { params }: { params: Promise<{ taskId: string }> }) {
   const user = await requireUser();
   const { taskId } = await params;
+  const denied = await requireTaskWriteForTask(user, taskId);
+  if (denied) return denied;
   const { projectId: targetProjectId, sectionId: targetSectionId } = await req.json();
 
   if (!targetProjectId) return NextResponse.json({ error: 'projectId required' }, { status: 400 });
@@ -39,6 +42,8 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ tas
   const [targetProject] = await db.select({ name: projects.name }).from(projects)
     .where(and(eq(projects.id, targetProjectId), eq(projects.orgId, user.orgId)));
   if (!targetProject) return NextResponse.json({ error: 'Project not found' }, { status: 404 });
+  const deniedTarget = await requireTaskWrite(user, targetProjectId);
+  if (deniedTarget) return deniedTarget;
 
   // Use provided sectionId or fall back to the first section of the target project
   let resolvedSectionId: string | null = targetSectionId ?? null;

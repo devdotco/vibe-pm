@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { db } from '@/lib/db';
 import { taskActivity, taskComments, commentReactions, users } from '@/lib/db/schema';
 import { requireUser } from '@/lib/auth/session';
-import { eq, and, isNull, asc, inArray } from 'drizzle-orm';
+import { eq, and, isNull, asc, inArray, ne } from 'drizzle-orm';
 
 export async function GET(_req: NextRequest, { params }: { params: Promise<{ taskId: string }> }) {
   const user = await requireUser();
@@ -24,7 +24,8 @@ export async function GET(_req: NextRequest, { params }: { params: Promise<{ tas
     })
     .from(taskActivity)
     .leftJoin(users, eq(taskActivity.userId, users.id))
-    .where(and(eq(taskActivity.taskId, taskId), eq(taskActivity.orgId, user.orgId)))
+    // The cron's once-per-due-date marker (cron/overdue) is bookkeeping, not history.
+    .where(and(eq(taskActivity.taskId, taskId), eq(taskActivity.orgId, user.orgId), ne(taskActivity.action, 'overdue_marker')))
     .orderBy(asc(taskActivity.createdAt));
 
   const commentRows = await db

@@ -7,6 +7,9 @@ import { autoAttachForms } from "@/lib/forms/service";
 import { logActivity } from "@/lib/activity";
 import { positionBetween } from "@/lib/ordering";
 import { eq, and, isNull, desc } from "drizzle-orm";
+import { dispatchEvent } from "@/lib/webhooks/dispatcher";
+import { onTaskCreated } from "@/lib/pm/task-events";
+import { requireTaskWrite } from "@/lib/pm/access";
 
 export async function POST(req: NextRequest) {
   const rawBody = await req.text();
@@ -74,6 +77,10 @@ export async function POST(req: NextRequest) {
     if (sessionUser && sessionUser.orgId !== project.orgId) {
       return NextResponse.json({ error: "Project not found" }, { status: 404 });
     }
+    if (sessionUser) {
+      const denied = await requireTaskWrite(sessionUser, projectId);
+      if (denied) return denied;
+    }
 
     // Find creator user by email if provided, WITHIN THE PROJECT'S ORG.
     //
@@ -97,7 +104,7 @@ export async function POST(req: NextRequest) {
     const [firstSection] = await db
       .select({ id: sections.id })
       .from(sections)
-      .where(eq(sections.projectId, projectId))
+      .where(and(eq(sections.projectId, projectId), eq(sections.orgId, project.orgId), eq(sections.isArchived, false)))
       .orderBy(sections.position)
       .limit(1);
 
@@ -147,6 +154,8 @@ export async function POST(req: NextRequest) {
     });
 
     await autoAttachForms(task);
+    dispatchEvent({ eventType: "task.created", orgId: project.orgId, projectId, taskId: task.id, triggeredBy: creatorId, data: { title } });
+    await onTaskCreated(task, { actorId: creatorId, actorName: sessionUser?.name });
 
     return NextResponse.json({ ok: true, taskId: task.id });
   }

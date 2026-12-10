@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { db } from "@/lib/db";
 import { projectChannelLinks, projects } from "@/lib/db/schema";
 import { requireUser } from "@/lib/auth/session";
+import { requireProjectManage } from "@/lib/pm/access";
 import { isSafeWebhookUrl } from "@/lib/webhooks";
 import { eq, and, sql } from "drizzle-orm";
 
@@ -29,6 +30,8 @@ export async function POST(
 ) {
   const user = await requireUser();
   const { projectId } = await params;
+  const denied = await requireProjectManage(user, projectId);
+  if (denied) return denied;
 
   // The project must be the caller's own. Without this, a channel link — and
   // the webhookUrl that goes with it — could be planted on ANY project id,

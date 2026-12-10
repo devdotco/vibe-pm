@@ -23,7 +23,7 @@ export async function dispatchEvent(payload: {
   milestoneId?: string;
   triggeredBy?: string;
   data: Record<string, string | undefined>;
-}): Promise<void> {
+}, options: { force?: boolean } = {}): Promise<boolean> {
   // projectId alone used to be enough — every caller of dispatchEvent passes
   // its OWN orgId, not one read off the project row, so an event dispatched
   // for the wrong org (see the projects/[projectId] PATCH ordering fix) or a
@@ -34,9 +34,13 @@ export async function dispatchEvent(payload: {
     .from(projectSettings)
     .where(and(eq(projectSettings.projectId, payload.projectId), eq(projectSettings.orgId, payload.orgId)));
 
+  // `force` is an automation's explicit "notify the channel": the person who
+  // wrote that rule asked for this post whatever the project's notifyOn says.
+  let queued = false;
   for (const setting of settings) {
     if (!setting.messagingChannelId) continue;
-    if (!setting.notifyOn.includes(payload.eventType)) continue;
+    if (!options.force && !setting.notifyOn.includes(payload.eventType)) continue;
+    queued = true;
 
     await db.insert(webhookOutbox).values({
       orgId: payload.orgId,
@@ -46,4 +50,5 @@ export async function dispatchEvent(payload: {
       status: "pending",
     });
   }
+  return queued;
 }

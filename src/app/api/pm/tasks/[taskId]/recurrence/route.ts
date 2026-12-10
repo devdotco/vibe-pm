@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { db } from '@/lib/db';
 import { taskRecurrence, tasks } from '@/lib/db/schema';
 import { requireUser } from '@/lib/auth/session';
+import { requireTaskWriteForTask } from '@/lib/pm/access';
 import { eq, and } from 'drizzle-orm';
 import { z } from 'zod';
 import { validate } from '@/lib/validate';
@@ -27,6 +28,8 @@ export async function GET(_req: NextRequest, { params }: { params: Promise<{ tas
 export async function POST(req: NextRequest, { params }: { params: Promise<{ taskId: string }> }) {
   const user = await requireUser();
   const { taskId } = await params;
+  const denied = await requireTaskWriteForTask(user, taskId);
+  if (denied) return denied;
 
   const [task] = await db.select({ id: tasks.id }).from(tasks)
     .where(and(eq(tasks.id, taskId), eq(tasks.orgId, user.orgId)));
@@ -50,6 +53,8 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ tas
 export async function DELETE(_req: NextRequest, { params }: { params: Promise<{ taskId: string }> }) {
   const user = await requireUser();
   const { taskId } = await params;
+  const denied = await requireTaskWriteForTask(user, taskId);
+  if (denied) return denied;
   await db.delete(taskRecurrence)
     .where(and(eq(taskRecurrence.taskId, taskId), eq(taskRecurrence.orgId, user.orgId)));
   return NextResponse.json({ deleted: true });

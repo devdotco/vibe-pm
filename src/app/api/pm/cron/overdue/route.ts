@@ -1,9 +1,14 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { db } from '@/lib/db';
-import { tasks, pmNotifications, taskRecurrence } from '@/lib/db/schema';
+import { tasks, taskRecurrence, taskActivity, type Automation } from '@/lib/db/schema';
+import { logActivity } from '@/lib/activity';
+import { assigneeIdsByTask, insertAssigneeRows } from '@/lib/pm/assignees';
+import { loadAutomations, runAutomations, snapshot } from '@/lib/pm/automations';
+import { createNotifications } from '@/lib/pm/notifications';
+import { onTaskCreated } from '@/lib/pm/task-events';
 import { requireCronAuth } from '@/lib/auth/service';
 import { dispatchEvent } from '@/lib/webhooks/dispatcher';
-import { and, isNull, notInArray, lte } from 'drizzle-orm';
+import { and, eq, inArray, isNull, lte, ne } from 'drizzle-orm';
 import { sql } from 'drizzle-orm';
 
 function nextOccurrence(rec: typeof taskRecurrence.$inferSelect): string | null {
@@ -57,7 +62,10 @@ export async function GET(req: NextRequest) {
   const today = new Date().toISOString().split('T')[0]!;
   const nowTime = new Date().toTimeString().slice(0, 5);
 
-  // ── Overdue notifications ─────────────────────────────────────────────────
+  // ── Overdue notifications + "task overdue" automations ─────────────────────
+  // Overdue is one definition everywhere (lib/pm/task-status isOverdue): past
+  // due and not completed. Blocked tasks count — a blocked task past its date
+  // is still late, and Portfolio and project stats say so too.
   const overdueTasks = await db.select().from(tasks).where(
     and(
       isNull(tasks.deletedAt),
@@ -65,17 +73,50 @@ export async function GET(req: NextRequest) {
         ${tasks.dueDate} < ${today}
         OR (${tasks.dueDate} = ${today} AND ${tasks.dueTime} IS NOT NULL AND ${tasks.dueTime} < ${nowTime}::time)
       )`,
-      notInArray(tasks.status, ['completed', 'blocked']),
+      ne(tasks.status, 'completed'),
     )
   ).limit(500);
 
+  // Every assignee, from both tables — see lib/pm/assignees.
+  const assigneesOf = new Map<string, string[]>();
+  for (const orgId of new Set(overdueTasks.map((t) => t.orgId))) {
+    const m = await assigneeIdsByTask(db, orgId, overdueTasks.filter((t) => t.orgId === orgId));
+    for (const [k, v] of m) assigneesOf.set(k, v);
+  }
+
+  // A task fires its overdue rules once per due date, not on every cron run:
+  // the marker row records which due date it already fired for.
+  const markers = overdueTasks.length
+    ? await db.select({ taskId: taskActivity.taskId, newValue: taskActivity.newValue }).from(taskActivity)
+        .where(and(inArray(taskActivity.taskId, overdueTasks.map((t) => t.id)), eq(taskActivity.action, 'overdue_marker')))
+    : [];
+  const fired = new Set(markers.map((m) => `${m.taskId}:${m.newValue}`));
+  const rulesByProject = new Map<string, Automation[]>();
+
   let processed = 0;
+  let automated = 0;
   for (const task of overdueTasks) {
-    await dispatchEvent({ eventType: 'task.overdue', orgId: task.orgId, projectId: task.projectId, taskId: task.id, data: { title: task.title } });
-    if (task.assigneeId) {
-      await db.insert(pmNotifications).values({
-        userId: task.assigneeId, orgId: task.orgId, type: 'task.overdue', taskId: task.id, projectId: task.projectId,
-      }).onConflictDoNothing();
+    const firstTime = !fired.has(`${task.id}:${task.dueDate}`);
+    if (firstTime) {
+      await dispatchEvent({ eventType: 'task.overdue', orgId: task.orgId, projectId: task.projectId, taskId: task.id, data: { title: task.title } });
+    }
+    // De-duplicated: no second unread "overdue" for the same task.
+    await createNotifications({
+      orgId: task.orgId, type: 'task.overdue', taskId: task.id, projectId: task.projectId,
+      userIds: assigneesOf.get(task.id) ?? [],
+    });
+    if (firstTime) {
+      const key = `${task.orgId}:${task.projectId}`;
+      if (!rulesByProject.has(key)) rulesByProject.set(key, await loadAutomations(task.orgId, task.projectId));
+      const rules = rulesByProject.get(key)!;
+      if (rules.some((r) => r.triggerType === 'task.overdue')) {
+        const run = await runAutomations({ kind: 'overdue', task: snapshot(task) }, { actorId: null }, rules);
+        automated += run.ran;
+      }
+      await logActivity({
+        taskId: task.id, projectId: task.projectId, orgId: task.orgId, userId: task.createdBy,
+        action: 'overdue_marker', newValue: task.dueDate,
+      }).catch(() => {});
     }
     processed++;
   }
@@ -89,8 +130,11 @@ export async function GET(req: NextRequest) {
     const [base] = await db.select().from(tasks).where(sql`${tasks.id} = ${rec.taskId}`);
     if (!base) continue;
 
+    // Same assignees as the task it repeats, on both sides of the record.
+    const baseAssignees = (await assigneeIdsByTask(db, base.orgId, [base])).get(base.id) ?? [];
+
     // Create new task copying the base
-    await db.insert(tasks).values({
+    const [created] = await db.insert(tasks).values({
       projectId: base.projectId,
       sectionId: base.sectionId,
       orgId: base.orgId,
@@ -98,7 +142,7 @@ export async function GET(req: NextRequest) {
       description: base.description,
       status: 'not_started',
       priority: base.priority,
-      assigneeId: base.assigneeId,
+      assigneeId: baseAssignees[0] ?? null,
       dueDate: rec.nextDueDate,
       startDate: null,
       labels: base.labels,
@@ -106,7 +150,11 @@ export async function GET(req: NextRequest) {
       parentTaskId: null,
       position: base.position + 0.001,
       createdBy: base.createdBy,
-    });
+    }).returning();
+    if (created) {
+      await insertAssigneeRows(db, { taskId: created.id, orgId: base.orgId, assigneeIds: baseAssignees, assignedBy: null });
+      await onTaskCreated(created, { actorId: null }, baseAssignees);
+    }
 
     const newOccurrenceCount = rec.occurrenceCount + 1;
     const nextDue = nextOccurrence(rec);
@@ -127,5 +175,5 @@ export async function GET(req: NextRequest) {
     generated++;
   }
 
-  return NextResponse.json({ processed, generated });
+  return NextResponse.json({ processed, automated, generated });
 }

@@ -4,6 +4,7 @@ import { tasks, taskAssignees, users, taskComments, taskAttachments } from '@/li
 import { requireUser } from '@/lib/auth/session';
 import { eq, and, isNull, asc, inArray, sql, ne, or, gte } from 'drizzle-orm';
 import { parseCompletedScope, RECENT_COMPLETED_DAYS } from '@/lib/pm/completed-scope';
+import { assignedTo } from '@/lib/pm/assignees';
 
 export async function GET(req: NextRequest, { params }: { params: Promise<{ projectId: string }> }) {
   const user = await requireUser();
@@ -50,7 +51,7 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ proj
     const since = new Date(Date.now() - RECENT_COMPLETED_DAYS * 24 * 60 * 60 * 1000);
     conditions.push(or(ne(tasks.status, 'completed'), gte(tasks.completedAt, since))!);
   }
-  if (assigneeId) conditions.push(eq(tasks.assigneeId, assigneeId));
+  if (assigneeId) conditions.push(assignedTo(assigneeId, user.orgId));
 
   const rows = await db.select().from(tasks)
     .where(and(...conditions))
@@ -71,6 +72,20 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ proj
   for (const r of assigneeRows) {
     if (!assigneesByTask[r.taskId]) assigneesByTask[r.taskId] = [];
     assigneesByTask[r.taskId]!.push({ id: r.userId, name: r.name, email: r.email });
+  }
+
+  // A primary assignee with no task_assignees row (written before the two were
+  // kept in step — CSV imports, mostly) still shows, first.
+  const missingPrimary = rows.filter((t) => t.assigneeId && !(assigneesByTask[t.id] ?? []).some((a) => a.id === t.assigneeId));
+  if (missingPrimary.length) {
+    const ids = [...new Set(missingPrimary.map((t) => t.assigneeId!))];
+    const people = await db.select({ id: users.id, name: users.name, email: users.email }).from(users)
+      .where(and(inArray(users.id, ids), eq(users.orgId, user.orgId)));
+    const byId = new Map(people.map((p) => [p.id, p]));
+    for (const t of missingPrimary) {
+      const p = byId.get(t.assigneeId!);
+      if (p) assigneesByTask[t.id] = [p, ...(assigneesByTask[t.id] ?? [])];
+    }
   }
 
   // Count subtasks per task

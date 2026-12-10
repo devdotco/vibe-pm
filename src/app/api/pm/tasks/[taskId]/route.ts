@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { db } from '@/lib/db';
-import { tasks, projects, automations, taskAssignees, users, sections } from '@/lib/db/schema';
+import { tasks, projects, users, sections } from '@/lib/db/schema';
 import { requireUser } from '@/lib/auth/session';
 import { logActivity } from '@/lib/activity';
 import { fireProjectWebhooks } from '@/lib/webhooks';
@@ -8,6 +8,11 @@ import { pusherServer, projectChannel, taskChannel } from '@/lib/pusher/server';
 import { eq, and, isNull } from 'drizzle-orm';
 import { sendTaskAssignedEmail } from '@/lib/email/notifications';
 import { validate, UpdateTaskSchema } from '@/lib/validate';
+import { dispatchEvent } from '@/lib/webhooks/dispatcher';
+import { requireTaskWrite } from '@/lib/pm/access';
+import { setPrimaryAssignee } from '@/lib/pm/assignees';
+import { sectionForStatus, statusPatch } from '@/lib/pm/task-status';
+import { onTaskChanged, reloadTask } from '@/lib/pm/task-events';
 
 export async function GET(_req: NextRequest, { params }: { params: Promise<{ taskId: string }> }) {
   const user = await requireUser();
@@ -27,6 +32,8 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ ta
   const [existing] = await db.select().from(tasks)
     .where(and(eq(tasks.id, taskId), eq(tasks.orgId, user.orgId), isNull(tasks.deletedAt)));
   if (!existing) return NextResponse.json({ error: 'Not found' }, { status: 404 });
+  const denied = await requireTaskWrite(user, existing.projectId);
+  if (denied) return denied;
 
   // Every id the body names must belong to this organization; a section must
   // also belong to this task's project, or the task vanishes from every board.
@@ -47,25 +54,29 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ ta
   }
 
   // When status changes, auto-move to the matching section on the board
-  const STATUS_TO_SECTION: Record<string, string> = {
-    not_started: 'To Do',
-    in_progress: 'In Progress',
-    blocked: 'Blocked',
-    completed: 'Done',
-  };
   const newStatus = body.status;
-  if (newStatus && newStatus !== existing.status && STATUS_TO_SECTION[newStatus] && !body.sectionId) {
+  if (newStatus && newStatus !== existing.status && body.sectionId === undefined) {
     const projectSections = await db.select().from(sections)
       .where(and(eq(sections.projectId, existing.projectId), eq(sections.orgId, user.orgId), eq(sections.isArchived, false)));
-    const match = projectSections.find(s =>
-      s.name.toLowerCase() === STATUS_TO_SECTION[newStatus]!.toLowerCase()
-    );
+    const match = sectionForStatus(newStatus, projectSections);
     if (match) body.sectionId = match.id;
   }
 
+  // Status and the completion columns move together — see lib/pm/task-status.
+  const { status: _status, assigneeId: newAssigneeId, ...rest } = body;
+  const completion = newStatus !== undefined ? statusPatch(newStatus, existing.status, user.id) : {};
+  const assigneeChanged = newAssigneeId !== undefined && newAssigneeId !== existing.assigneeId;
+
   const [task] = await db.transaction(async (tx) => {
-    const [updated] = await tx.update(tasks).set({ ...body, updatedAt: new Date() })
+    const [updated] = await tx.update(tasks).set({ ...rest, ...completion, updatedAt: new Date() })
       .where(and(eq(tasks.id, taskId), eq(tasks.orgId, user.orgId))).returning();
+
+    // assignee_id and task_assignees stay in step — see lib/pm/assignees.
+    if (assigneeChanged) {
+      await setPrimaryAssignee(tx, {
+        taskId, orgId: user.orgId, previous: existing.assigneeId, next: newAssigneeId ?? null, assignedBy: user.id,
+      });
+    }
 
     // log field changes
     const trackFields: Array<[keyof typeof body, string]> = [
@@ -75,27 +86,31 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ ta
     ];
     for (const [field, action] of trackFields) {
       if (body[field] !== undefined && body[field] !== existing[field as keyof typeof existing]) {
+        const reopened = field === 'status' && existing.status === 'completed';
         await logActivity({
           taskId, projectId: existing.projectId, orgId: user.orgId, userId: user.id,
-          action, oldValue: String(existing[field as keyof typeof existing] ?? ''),
-          newValue: String(body[field]),
+          action: reopened ? 'reopened' : field === 'status' && body.status === 'completed' ? 'completed' : action,
+          oldValue: String(existing[field as keyof typeof existing] ?? ''),
+          newValue: String(body[field] ?? ''),
         }, tx);
       }
+    }
+    if (body.isMilestone !== undefined && body.isMilestone !== existing.isMilestone) {
+      await logActivity({
+        taskId, projectId: existing.projectId, orgId: user.orgId, userId: user.id,
+        action: body.isMilestone ? 'marked_milestone' : 'unmarked_milestone',
+      }, tx);
     }
     return [updated];
   });
 
-  pusherServer.trigger(projectChannel(existing.projectId, user.orgId), 'task.updated', { task }).catch(() => {});
-  pusherServer.trigger(taskChannel(taskId), 'task.updated', { task }).catch(() => {});
-
   // email notification: assignee changed
-  const newAssigneeId = body.assigneeId;
-  if (newAssigneeId && newAssigneeId !== existing.assigneeId) {
+  if (newAssigneeId && assigneeChanged) {
     (async () => {
       const [proj] = await db.select({ name: projects.name }).from(projects)
-        .where(eq(projects.id, existing.projectId)).limit(1);
+        .where(and(eq(projects.id, existing.projectId), eq(projects.orgId, user.orgId))).limit(1);
       const [assignee] = await db.select({ email: users.email, name: users.name })
-        .from(users).where(eq(users.id, newAssigneeId)).limit(1);
+        .from(users).where(and(eq(users.id, newAssigneeId), eq(users.orgId, user.orgId))).limit(1);
       if (proj && assignee && assignee.email !== user.email) {
         sendTaskAssignedEmail({
           taskId,
@@ -110,9 +125,10 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ ta
   }
 
   // fire cross-app webhook
-  const [proj] = await db.select({ name: projects.name }).from(projects).where(eq(projects.id, existing.projectId)).limit(1);
+  const [proj] = await db.select({ name: projects.name }).from(projects)
+    .where(and(eq(projects.id, existing.projectId), eq(projects.orgId, user.orgId))).limit(1);
   if (proj) {
-    const webhookEvent = task.status === 'completed' ? 'task.completed' : 'task.updated';
+    const webhookEvent = task.status === 'completed' && existing.status !== 'completed' ? 'task.completed' : 'task.updated';
     fireProjectWebhooks(user.orgId, existing.projectId, webhookEvent, {
       taskId: task.id,
       taskTitle: task.title,
@@ -122,74 +138,39 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ ta
       status: task.status,
     }).catch(() => {});
   }
-
-  // ── Automation engine ──────────────────────────────────────────────────────
-  // projectId alone used to select which automations run here. A projectId
-  // is only ever unique to one org in practice, but the automations POST
-  // route used to let a caller plant a row against ANY projectId while
-  // stamping their own orgId on it (now fixed) — this org filter is the
-  // second half of closing that off, so a stray cross-org row can't run
-  // just because it happens to still exist.
-  try {
-    const activeAutomations = await db.select().from(automations)
-      .where(and(eq(automations.projectId, existing.projectId), eq(automations.orgId, user.orgId), eq(automations.isEnabled, true)));
-
-    for (const auto of activeAutomations) {
-      let triggered = false;
-
-      if (auto.triggerType === 'task.completed' && task.status === 'completed' && existing.status !== 'completed') {
-        triggered = true;
-      } else if (auto.triggerType === 'status.changed') {
-        const cond = auto.triggerConditions as { value?: string } | null;
-        if (body.status !== undefined && body.status !== existing.status) {
-          triggered = cond?.value === undefined || cond.value === task.status;
-        }
-      } else if (auto.triggerType === 'task.assigned' && body.assigneeId !== undefined && body.assigneeId !== existing.assigneeId) {
-        triggered = true;
-      }
-
-      if (!triggered) continue;
-
-      const params = auto.actionParams as Record<string, string> | null ?? {};
-
-      // taskId/auto.id are already confirmed to belong to `user.orgId` (via
-      // `existing` and the automations select above); the org predicate here
-      // is defense in depth so these writes can never touch a row in another
-      // org even if that upstream guarantee is ever loosened.
-      if (auto.actionType === 'change_status' && params.status) {
-        await db.update(tasks).set({ status: params.status, updatedAt: new Date() })
-          .where(and(eq(tasks.id, taskId), eq(tasks.orgId, user.orgId)));
-      } else if (auto.actionType === 'assign_user' && params.userId) {
-        await db.insert(taskAssignees)
-          .values({ taskId, userId: params.userId, orgId: user.orgId })
-          .onConflictDoNothing();
-      } else if (auto.actionType === 'add_label' && params.label) {
-        const current = (task.labels ?? []) as string[];
-        if (!current.includes(params.label)) {
-          await db.update(tasks).set({ labels: [...current, params.label], updatedAt: new Date() })
-            .where(and(eq(tasks.id, taskId), eq(tasks.orgId, user.orgId)));
-        }
-      } else if (auto.actionType === 'move_section' && params.sectionId) {
-        await db.update(tasks).set({ sectionId: params.sectionId, updatedAt: new Date() })
-          .where(and(eq(tasks.id, taskId), eq(tasks.orgId, user.orgId)));
-      }
-
-      // bump run count
-      await db.update(automations)
-        .set({ runCount: (auto.runCount ?? 0) + 1, lastRunAt: new Date() })
-        .where(and(eq(automations.id, auto.id), eq(automations.orgId, user.orgId)));
-    }
-  } catch {
-    // automation errors must never fail the response
+  if (task.status === 'completed' && existing.status !== 'completed') {
+    dispatchEvent({ eventType: 'task.completed', orgId: user.orgId, projectId: existing.projectId, taskId, triggeredBy: user.id, data: { title: task.title } });
   }
 
-  return NextResponse.json({ task });
+  // Notifications + automations (lib/pm/automations). Never fails the response.
+  const run = await onTaskChanged(existing, task, { actorId: user.id, actorName: user.name }, {
+    assigneesAdded: assigneeChanged && newAssigneeId ? [newAssigneeId] : [],
+  });
+  const finalTask = run.ran > 0 ? (await reloadTask(taskId, user.orgId)) ?? task : task;
+
+  pusherServer.trigger(projectChannel(existing.projectId, user.orgId), 'task.updated', { task: finalTask }).catch(() => {});
+  pusherServer.trigger(taskChannel(taskId), 'task.updated', { task: finalTask }).catch(() => {});
+
+  return NextResponse.json({ task: finalTask });
 }
 
 export async function DELETE(_req: NextRequest, { params }: { params: Promise<{ taskId: string }> }) {
   const user = await requireUser();
   const { taskId } = await params;
-  await db.update(tasks).set({ deletedAt: new Date() })
-    .where(and(eq(tasks.id, taskId), eq(tasks.orgId, user.orgId)));
+  const [existing] = await db.select({ id: tasks.id, projectId: tasks.projectId }).from(tasks)
+    .where(and(eq(tasks.id, taskId), eq(tasks.orgId, user.orgId), isNull(tasks.deletedAt)));
+  if (!existing) return NextResponse.json({ error: 'Not found' }, { status: 404 });
+  const denied = await requireTaskWrite(user, existing.projectId);
+  if (denied) return denied;
+  const now = new Date();
+  await db.transaction(async (tx) => {
+    await tx.update(tasks).set({ deletedAt: now })
+      .where(and(eq(tasks.id, taskId), eq(tasks.orgId, user.orgId)));
+    // Its subtasks go with it, or they would linger in My Tasks with no parent.
+    await tx.update(tasks).set({ deletedAt: now })
+      .where(and(eq(tasks.parentTaskId, taskId), eq(tasks.orgId, user.orgId), isNull(tasks.deletedAt)));
+    await logActivity({ taskId, projectId: existing.projectId, orgId: user.orgId, userId: user.id, action: 'deleted' }, tx);
+  });
+  pusherServer.trigger(projectChannel(existing.projectId, user.orgId), 'task.deleted', { id: taskId }).catch(() => {});
   return NextResponse.json({ success: true });
 }

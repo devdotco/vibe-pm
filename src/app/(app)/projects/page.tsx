@@ -220,7 +220,35 @@ export default function ProjectsPage() {
   const [projects, setProjects] = useState<Project[]>([]);
   const [loading, setLoading] = useState(true);
   const [showNewProject, setShowNewProject] = useState(false);
-  const [filter, setFilter] = useState<"all" | "active" | "completed">("all");
+  const [filter, setFilter] = useState<"all" | "active" | "completed" | "archived">("all");
+  const [archived, setArchived] = useState<Project[] | null>(null);
+  const [restoreError, setRestoreError] = useState("");
+
+  // Settings › Archive lands here with ?filter=archived
+  useEffect(() => {
+    if (new URLSearchParams(window.location.search).get("filter") === "archived") setFilter("archived");
+  }, []);
+
+  useEffect(() => {
+    if (filter !== "archived" || archived !== null) return;
+    apiFetch("/api/pm/projects?status=archived")
+      .then((r) => r.json())
+      .then((d: { projects?: Project[] }) => setArchived(d.projects ?? []))
+      .catch(() => setArchived([]));
+  }, [filter, archived]);
+
+  const restore = async (project: Project) => {
+    setRestoreError("");
+    const res = await apiFetch(`/api/pm/projects/${project.id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ status: "active" }),
+    });
+    const d = await res.json().catch(() => ({}));
+    if (!res.ok) { setRestoreError(d.error ?? "Could not restore the project"); return; }
+    setArchived((prev) => (prev ?? []).filter((p) => p.id !== project.id));
+    setProjects((prev) => [{ ...project, ...(d.project ?? {}), status: "active" }, ...prev]);
+  };
 
   useEffect(() => {
     apiFetch("/api/pm/preferences")
@@ -247,7 +275,9 @@ export default function ProjectsPage() {
   }, []);
 
   const filtered =
-    filter === "all"
+    filter === "archived"
+      ? archived ?? []
+      : filter === "all"
       ? projects
       : projects.filter((p) =>
           filter === "completed"
@@ -306,7 +336,7 @@ export default function ProjectsPage() {
           paddingBottom: "0",
         }}
       >
-        {(["all", "active", "completed"] as const).map((f) => (
+        {(["all", "active", "completed", "archived"] as const).map((f) => (
           <button
             key={f}
             onClick={() => setFilter(f)}
@@ -333,7 +363,10 @@ export default function ProjectsPage() {
       </div>
 
       {/* Projects grid */}
-      {loading ? (
+      {restoreError && (
+        <div role="alert" style={{ marginBottom: "12px", fontSize: "13px", color: "#dc2626" }}>{restoreError}</div>
+      )}
+      {loading || (filter === "archived" && archived === null) ? (
         <div style={{ color: "var(--text-muted)", padding: "32px" }}>
           Loading...
         </div>
@@ -347,10 +380,12 @@ export default function ProjectsPage() {
         >
           <div style={{ fontSize: "40px", marginBottom: "12px" }}>📋</div>
           <div style={{ fontSize: "16px", fontWeight: 500, marginBottom: "8px", color: "var(--text-primary)" }}>
-            No projects yet
+            {filter === "archived" ? "No archived projects" : "No projects yet"}
           </div>
           <div style={{ fontSize: "13px" }}>
-            Create your first project to get started.
+            {filter === "archived"
+              ? "Projects you archive from Settings appear here and can be restored."
+              : "Create your first project to get started."}
           </div>
         </div>
       ) : (
@@ -421,6 +456,23 @@ export default function ProjectsPage() {
                 </div>
                 <StatusBadge status={project.status} />
               </div>
+              {project.status === "archived" && (
+                <button
+                  onClick={(e) => { e.preventDefault(); e.stopPropagation(); restore(project); }}
+                  style={{
+                    alignSelf: "flex-start",
+                    padding: "5px 12px",
+                    fontSize: "12px",
+                    border: "1px solid var(--border)",
+                    borderRadius: "6px",
+                    background: "var(--bg)",
+                    color: "var(--text-primary)",
+                    cursor: "pointer",
+                  }}
+                >
+                  Restore
+                </button>
+              )}
               {project.description && (
                 <div
                   style={{

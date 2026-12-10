@@ -7,6 +7,8 @@ import { autoAttachForms } from '@/lib/forms/service';
 import { dispatchEvent } from '@/lib/webhooks/dispatcher';
 import { positionBetween } from '@/lib/ordering';
 import { eq, and, isNull, desc, asc } from 'drizzle-orm';
+import { insertAssigneeRows, normalizeAssigneeIds, assignedTo } from '@/lib/pm/assignees';
+import { onTaskCreated } from '@/lib/pm/task-events';
 
 export async function GET(req: NextRequest) {
   if (!requireServiceAuth(req)) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
@@ -19,7 +21,7 @@ export async function GET(req: NextRequest) {
   const conditions = [eq(tasks.orgId, orgId), isNull(tasks.deletedAt)];
   if (projectId) conditions.push(eq(tasks.projectId, projectId));
   if (status) conditions.push(eq(tasks.status, status));
-  if (assigneeId) conditions.push(eq(tasks.assigneeId, assigneeId));
+  if (assigneeId) conditions.push(assignedTo(assigneeId, orgId));
   const rows = await db.select().from(tasks).where(and(...conditions)).limit(100);
   return NextResponse.json({ tasks: rows });
 }
@@ -67,10 +69,12 @@ export async function POST(req: NextRequest) {
   const [task] = await db.transaction(async (tx) => {
     const [t] = await tx.insert(tasks).values({
       projectId, sectionId: firstSection?.id, orgId, title, description,
-      priority: priority ?? 'none', assigneeId, dueDate, position,
+      priority: priority ?? 'none', assigneeId: assigneeId || null, dueDate, position,
       sourceMessageId, sourceChannelId, createdBy: createdByUserId,
     }).returning();
     await logActivity({ taskId: t.id, projectId, orgId, userId: createdByUserId, action: 'created' }, tx);
+    // Both sides of the assignee record — see lib/pm/assignees.
+    await insertAssigneeRows(tx, { taskId: t.id, orgId, assigneeIds: normalizeAssigneeIds(assigneeId), assignedBy: createdByUserId });
     return [t];
   });
 
@@ -79,5 +83,6 @@ export async function POST(req: NextRequest) {
   await autoAttachForms(task);
 
   dispatchEvent({ eventType: 'task.created', orgId, projectId, taskId: task.id, triggeredBy: createdByUserId, data: { title } });
+  await onTaskCreated(task, { actorId: createdByUserId });
   return NextResponse.json({ success: true, task }, { status: 201 });
 }

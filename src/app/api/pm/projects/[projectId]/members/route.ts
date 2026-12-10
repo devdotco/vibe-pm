@@ -5,6 +5,9 @@ import { requireUser } from '@/lib/auth/session';
 import { eq, and } from 'drizzle-orm';
 import sgMail from '@sendgrid/mail';
 import { escapeHtml } from '@/lib/email/notifications';
+import { requireProjectManage } from '@/lib/pm/access';
+
+const PROJECT_ROLES = ['viewer', 'editor', 'admin', 'owner'];
 
 export async function GET(_req: NextRequest, { params }: { params: Promise<{ projectId: string }> }) {
   const user = await requireUser();
@@ -27,7 +30,11 @@ export async function GET(_req: NextRequest, { params }: { params: Promise<{ pro
 export async function POST(req: NextRequest, { params }: { params: Promise<{ projectId: string }> }) {
   const user = await requireUser();
   const { projectId } = await params;
-  const { userId, role } = await req.json();
+  const denied = await requireProjectManage(user, projectId);
+  if (denied) return denied;
+  const { userId, role } = (await req.json().catch(() => ({}))) as { userId?: string; role?: string };
+  if (typeof userId !== 'string') return NextResponse.json({ error: 'userId required' }, { status: 400 });
+  if (role !== undefined && !PROJECT_ROLES.includes(role)) return NextResponse.json({ error: 'Invalid role' }, { status: 400 });
 
   /*
    * This inserted whatever (projectId, userId) the caller sent, stamped with
@@ -51,6 +58,7 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ pro
 
   const [member] = await db.insert(projectMembers)
     .values({ projectId, orgId: user.orgId, userId, role: role ?? 'editor' })
+    .onConflictDoUpdate({ target: [projectMembers.projectId, projectMembers.userId], set: { role: role ?? 'editor' } })
     .returning();
 
   // Email the added member (fire and forget)

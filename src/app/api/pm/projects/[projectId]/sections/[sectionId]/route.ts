@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { db } from "@/lib/db";
 import { sections } from "@/lib/db/schema";
 import { requireUser } from "@/lib/auth/session";
+import { requireTaskWriteForSection } from "@/lib/pm/access";
 import { eq, and } from "drizzle-orm";
 
 export async function PATCH(
@@ -10,6 +11,8 @@ export async function PATCH(
 ) {
   const user = await requireUser();
   const { sectionId } = await params;
+  const denied = await requireTaskWriteForSection(user, sectionId);
+  if (denied) return denied;
   const body = await req.json();
   const allowed = ["name", "color", "position"] as const;
   const patch: Partial<{ name: string; color: string | null; position: number }> = {};
@@ -33,6 +36,8 @@ export async function DELETE(
 ) {
   const user = await requireUser();
   const { sectionId } = await params;
+  const denied = await requireTaskWriteForSection(user, sectionId);
+  if (denied) return denied;
   const [section] = await db
     .update(sections)
     .set({ isArchived: true, updatedAt: new Date() })

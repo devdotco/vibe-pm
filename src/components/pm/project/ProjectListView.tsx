@@ -1,6 +1,6 @@
 "use client";
 import { useState, useRef, useEffect, useCallback } from "react";
-import { apiFetch } from "@/lib/base-path";
+import { apiFetch, withBase } from "@/lib/base-path";
 import { getOrgUsers } from "@/lib/pm-lookups";
 import { RECENT_COMPLETED_DAYS, type CompletedScope } from "@/lib/pm/completed-scope";
 import { NO_SECTION_KEY, NO_SECTION_LABEL, hasNoVisibleSection } from "@/lib/pm/sections";
@@ -15,8 +15,9 @@ interface Task {
   position: number; labels: string[]; completedAt: string | null;
   assignees?: Assignee[]; subtaskCount?: number; parentTaskId?: string | null;
   commentCount?: number; attachmentCount?: number; createdAt?: string; updatedAt?: string;
+  customFields?: Record<string, unknown> | null;
 }
-interface ProjectInfo { name: string; color: string; }
+interface ProjectInfo { name: string; color: string; isPublic?: boolean; }
 interface ProjectListViewProps {
   projectId: string;
   project?: ProjectInfo | null;
@@ -32,15 +33,23 @@ interface ProjectListViewProps {
 }
 type SortField = "position" | "dueDate" | "priority" | "title" | "createdAt" | "updatedAt";
 type GroupBy = "section" | "assignee" | "priority" | "status";
-interface ColVis { dueDate: boolean; collaborators: boolean; projects: boolean; visibility: boolean; }
+// "Task visibility" was a hardcoded "Only me" on every row; Priority and Status are real columns.
+interface ColVis { dueDate: boolean; collaborators: boolean; projects: boolean; priority: boolean; status: boolean; }
 interface Filters { priorities: string[]; dueDates: string[]; hiddenSections: string[]; assignees: string[]; completion: "all" | "incomplete" | "complete"; }
 interface TaskGroup { key: string; label: string; tasks: Task[]; sectionId?: string; }
+type RowAction = "open" | "toggle" | "duplicate" | "copy" | "delete";
 
 // ── Constants ─────────────────────────────────────────────────────────────────
 
 const PRIORITY_ORDER: Record<string, number> = { urgent: 0, high: 1, medium: 2, low: 3, none: 4 };
 const PRIORITY_COLORS: Record<string, string> = {
   urgent: "#ef4444", high: "#f97316", medium: "#eab308", low: "#22c55e", none: "#9ca3af",
+};
+const STATUS_LABELS: Record<string, string> = {
+  not_started: "Not started", in_progress: "In progress", blocked: "Blocked", completed: "Completed",
+};
+const STATUS_COLORS: Record<string, string> = {
+  not_started: "#9ca3af", in_progress: "#3b82f6", blocked: "#ef4444", completed: "#22c55e",
 };
 const SECTION_COLORS = [
   { label: "Default", value: null },
@@ -78,7 +87,7 @@ function isOverdue(d: string | null, done: boolean): boolean {
 }
 
 
-function buildGridCols(cols: ColVis): string {
+function buildGridCols(cols: ColVis, customFields: string[]): string {
   return [
     "8px",
     "22px",
@@ -87,9 +96,95 @@ function buildGridCols(cols: ColVis): string {
     cols.dueDate ? "90px" : null,
     cols.collaborators ? "130px" : null,
     cols.projects ? "140px" : null,
-    cols.visibility ? "130px" : null,
+    cols.priority ? "100px" : null,
+    cols.status ? "115px" : null,
+    ...customFields.map(() => "130px"),
     "28px",
   ].filter(Boolean).join(" ");
+}
+
+/** Link to a task in this project, for "Copy link". */
+function taskUrl(projectId: string, taskId: string): string {
+  const origin = typeof window !== "undefined" ? window.location.origin : "";
+  return `${origin}${withBase(`/projects/${projectId}?view=list&task=${taskId}`)}`;
+}
+
+function fieldText(v: unknown): string {
+  if (v === null || v === undefined) return "";
+  return String(v);
+}
+
+// ── Inline cells ──────────────────────────────────────────────────────────────
+
+const cellSelect: React.CSSProperties = {
+  width: "100%", padding: "2px 4px", fontSize: "12px", border: "1px solid transparent", borderRadius: "4px",
+  background: "transparent", cursor: "pointer", outline: "none",
+};
+
+function CustomFieldCell({ value, onSave }: { value: string; onSave: (v: string) => void }) {
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState(value);
+  useEffect(() => { if (!editing) setDraft(value); }, [value, editing]);
+  if (editing) {
+    return (
+      <input
+        autoFocus value={draft} onChange={e => setDraft(e.target.value)}
+        onClick={e => e.stopPropagation()}
+        onKeyDown={e => {
+          if (e.key === "Enter") { setEditing(false); if (draft !== value) onSave(draft); }
+          if (e.key === "Escape") { setEditing(false); setDraft(value); }
+        }}
+        onBlur={() => { setEditing(false); if (draft !== value) onSave(draft); }}
+        style={{ width: "100%", padding: "2px 6px", fontSize: "12px", border: "1px solid var(--accent)", borderRadius: "4px", background: "var(--bg)", color: "var(--text-primary)", outline: "none", boxSizing: "border-box" }}
+      />
+    );
+  }
+  return (
+    <button
+      onClick={e => { e.stopPropagation(); setEditing(true); }}
+      title="Click to edit"
+      style={{ width: "100%", textAlign: "left", background: "none", border: "none", cursor: "text", padding: "2px 0", fontSize: "12px", color: value ? "var(--text-secondary)" : "var(--text-muted)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+    >{value || "—"}</button>
+  );
+}
+
+function RowMenu({ task, onAction }: { task: Task; onAction: (a: RowAction) => void }) {
+  const [open, setOpen] = useState(false);
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const h = (e: MouseEvent) => { if (ref.current && !ref.current.contains(e.target as Node)) setOpen(false); };
+    document.addEventListener("mousedown", h);
+    return () => document.removeEventListener("mousedown", h);
+  }, [open]);
+  const done = task.status === "completed";
+  const item = (label: string, a: RowAction, danger = false) => (
+    <button
+      onClick={e => { e.stopPropagation(); setOpen(false); onAction(a); }}
+      style={{ display: "block", width: "100%", textAlign: "left", padding: "7px 12px", background: "none", border: "none", cursor: "pointer", fontSize: "13px", color: danger ? "#ef4444" : "var(--text-primary)", borderRadius: "4px", whiteSpace: "nowrap" }}
+      onMouseEnter={e => (e.currentTarget.style.background = "var(--panel-hover)")}
+      onMouseLeave={e => (e.currentTarget.style.background = "none")}
+    >{label}</button>
+  );
+  return (
+    <div ref={ref} style={{ position: "relative" }}>
+      <button
+        onClick={e => { e.stopPropagation(); setOpen(o => !o); }}
+        title="Task actions"
+        style={{ background: "none", border: "none", cursor: "pointer", color: "var(--text-muted)", fontSize: "13px", padding: 0 }}
+      >···</button>
+      {open && (
+        <div style={{ position: "absolute", top: "100%", right: 0, zIndex: 250, background: "var(--bg-elevated)", border: "1px solid var(--border)", borderRadius: "8px", boxShadow: "0 8px 24px rgba(0,0,0,0.12)", minWidth: "170px", padding: "4px" }}>
+          {item("Open", "open")}
+          {item(done ? "Mark incomplete" : "Mark complete", "toggle")}
+          {item("Duplicate", "duplicate")}
+          {item("Copy link", "copy")}
+          <div style={{ borderTop: "1px solid var(--border)", margin: "4px 0" }} />
+          {item("Delete task…", "delete", true)}
+        </div>
+      )}
+    </div>
+  );
 }
 
 // ── Checkbox ──────────────────────────────────────────────────────────────────
@@ -176,10 +271,11 @@ function ProjectBadge({ name, color }: { name: string; color: string }) {
 // ── Column header ─────────────────────────────────────────────────────────────
 
 function ColumnHeader({
-  gridCols, cols, sortField, sortDir, onSort,
+  gridCols, cols, sortField, sortDir, onSort, customFields, onAddColumn,
 }: {
   gridCols: string; cols: ColVis; sortField: SortField;
   sortDir: "asc" | "desc"; onSort: (f: SortField) => void;
+  customFields: string[]; onAddColumn: () => void;
 }) {
   const hdr = (label: string, field?: SortField): React.ReactNode => (
     <div
@@ -215,10 +311,14 @@ function ColumnHeader({
       {cols.dueDate && hdr("Due date", "dueDate")}
       {cols.collaborators && hdr("Collaborators")}
       {cols.projects && hdr("Projects")}
-      {cols.visibility && hdr("Task visibility")}
+      {cols.priority && hdr("Priority", "priority")}
+      {cols.status && hdr("Status")}
+      {customFields.map(name => <div key={name} style={{ minWidth: 0 }}>{hdr(name)}</div>)}
       <button
+        onMouseDown={e => e.stopPropagation()}
+        onClick={onAddColumn}
         style={{ background: "none", border: "none", cursor: "pointer", color: "var(--text-muted)", fontSize: "14px", padding: "0", display: "flex", alignItems: "center", justifyContent: "center" }}
-        title="Add column"
+        title="Columns and custom fields"
       >+</button>
     </div>
   );
@@ -423,6 +523,8 @@ function FilterPanel({ filters, sections, taskAssignees, onFilters, onClose }: {
 function ListToolbar({
   sortField, sortDir, onSort, groupBy, onGroup,
   cols, onToggleCol, filters, onFilters, sections, taskAssignees, onAddTask,
+  showOptions, setShowOptions, search, onSearch,
+  customFields, hiddenCustom, onToggleCustom, onAddCustomField, onRemoveCustomField, customFieldError,
 }: {
   sortField: SortField; sortDir: "asc" | "desc"; onSort: (f: SortField) => void;
   groupBy: GroupBy; onGroup: (g: GroupBy) => void;
@@ -430,11 +532,18 @@ function ListToolbar({
   filters: Filters; onFilters: (f: Filters) => void;
   sections: Section[]; taskAssignees: Assignee[];
   onAddTask: () => void;
+  /** Lifted so the "+" column header can open Options › Columns too. */
+  showOptions: boolean; setShowOptions: (v: boolean | ((o: boolean) => boolean)) => void;
+  search: string; onSearch: (q: string) => void;
+  customFields: string[]; hiddenCustom: string[]; onToggleCustom: (name: string) => void;
+  onAddCustomField: (name: string) => void; onRemoveCustomField: (name: string) => void;
+  customFieldError: string;
 }) {
   const [showSort, setShowSort] = useState(false);
   const [showGroup, setShowGroup] = useState(false);
-  const [showOptions, setShowOptions] = useState(false);
   const [showFilter, setShowFilter] = useState(false);
+  const [showSearch, setShowSearch] = useState(false);
+  const [newField, setNewField] = useState("");
   const dropRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -445,7 +554,7 @@ function ListToolbar({
     };
     document.addEventListener("mousedown", h);
     return () => document.removeEventListener("mousedown", h);
-  }, []);
+  }, [setShowOptions]);
 
   const hasActiveSort = sortField !== "position";
   const hasActiveGroup = groupBy !== "section";
@@ -480,7 +589,8 @@ function ListToolbar({
     { label: "Due date", key: "dueDate" },
     { label: "Collaborators", key: "collaborators" },
     { label: "Projects", key: "projects" },
-    { label: "Task visibility", key: "visibility" },
+    { label: "Priority", key: "priority" },
+    { label: "Status", key: "status" },
   ];
 
   const dropStyle: React.CSSProperties = {
@@ -551,14 +661,53 @@ function ListToolbar({
                     {o.label}
                   </label>
                 ))}
+                {customFields.length > 0 && (
+                  <div style={{ fontSize: "11px", fontWeight: 600, color: "var(--text-muted)", textTransform: "uppercase", letterSpacing: "0.04em", margin: "10px 0 6px" }}>Custom fields</div>
+                )}
+                {customFields.map(name => (
+                  <div key={name} style={{ display: "flex", alignItems: "center", gap: "8px", padding: "4px 0", fontSize: "13px", color: "var(--text-primary)" }}>
+                    <label style={{ display: "flex", alignItems: "center", gap: "8px", cursor: "pointer", flex: 1, minWidth: 0 }}>
+                      <input type="checkbox" checked={!hiddenCustom.includes(name)} onChange={() => onToggleCustom(name)} style={{ accentColor: "var(--accent)" }} />
+                      <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{name}</span>
+                    </label>
+                    <button
+                      onClick={() => { if (confirm(`Remove the "${name}" column from this project? Values already entered stay on the tasks.`)) onRemoveCustomField(name); }}
+                      title="Remove column"
+                      style={{ background: "none", border: "none", cursor: "pointer", color: "var(--text-muted)", fontSize: "14px", padding: 0 }}
+                    >×</button>
+                  </div>
+                ))}
                 <div style={{ borderTop: "1px solid var(--border)", marginTop: "8px", paddingTop: "8px" }}>
-                  <span style={{ fontSize: "12px", color: "var(--text-muted)" }}>+ Add custom field (coming soon)</span>
+                  <form
+                    onSubmit={e => { e.preventDefault(); const n = newField.trim(); if (n) { onAddCustomField(n); setNewField(""); } }}
+                    style={{ display: "flex", gap: "6px" }}
+                  >
+                    <input
+                      value={newField} onChange={e => setNewField(e.target.value)} maxLength={100}
+                      placeholder="+ Add custom field…"
+                      style={{ flex: 1, minWidth: 0, padding: "4px 8px", border: "1px solid var(--border)", borderRadius: "5px", fontSize: "12px", background: "var(--bg)", color: "var(--text-primary)", outline: "none" }}
+                    />
+                    <button type="submit" disabled={!newField.trim()} style={{ padding: "4px 10px", fontSize: "12px", background: "var(--accent)", color: "white", border: "none", borderRadius: "5px", cursor: "pointer", opacity: newField.trim() ? 1 : 0.5 }}>Add</button>
+                  </form>
+                  {customFieldError && <div style={{ fontSize: "11px", color: "#ef4444", marginTop: "4px" }}>{customFieldError}</div>}
                 </div>
               </div>
             )}
           </div>
 
-          <button style={tbtn()}>🔍</button>
+          {(showSearch || search) && (
+            <input
+              autoFocus value={search} onChange={e => onSearch(e.target.value)}
+              onKeyDown={e => { if (e.key === "Escape") { onSearch(""); setShowSearch(false); } }}
+              placeholder="Search tasks…"
+              style={{ padding: "4px 8px", border: "1px solid var(--accent)", borderRadius: "5px", fontSize: "12px", background: "var(--bg)", color: "var(--text-primary)", outline: "none", width: "160px" }}
+            />
+          )}
+          <button
+            onClick={() => { if (showSearch || search) { onSearch(""); setShowSearch(false); } else setShowSearch(true); }}
+            title={showSearch || search ? "Clear search" : "Search tasks"}
+            style={tbtn(!!search)}
+          >{showSearch || search ? "✕" : "🔍"}</button>
         </div>
       </div>
 
@@ -695,16 +844,22 @@ interface TaskRowProps {
   setAddingSubtaskFor: (id: string | null) => void;
   onAddSubtask: (parentId: string, title: string) => Promise<void>;
   selected: boolean;
+  /** Every selected id — subtask rows look themselves up, not at their parent. */
+  selectedIds: Set<string>;
   onToggleSelect: (id: string) => void;
   anySelected: boolean;
   activeTaskId?: string | null;
+  customFields: string[];
+  onUpdate: (task: Task, patch: Partial<Task>) => void;
+  onRowAction: (task: Task, action: RowAction) => void;
 }
 
 function TaskRow({
   task, project, depth, cols, gridCols,
   subtasks, expanded, onToggleExpand, onToggleComplete, onTaskClick,
   addingSubtaskFor, setAddingSubtaskFor, onAddSubtask, projectId,
-  selected, onToggleSelect, anySelected, activeTaskId,
+  selected, selectedIds, onToggleSelect, anySelected, activeTaskId,
+  customFields, onUpdate, onRowAction,
 }: TaskRowProps) {
   const [hovered, setHovered] = useState(false);
   const [subtaskTitle, setSubtaskTitle] = useState("");
@@ -829,19 +984,45 @@ function TaskRow({
           </div>
         )}
 
-        {/* Visibility */}
-        {cols.visibility && (
-          <div style={{ padding: "0 8px", fontSize: "11px", color: "var(--text-muted)", display: "flex", alignItems: "center", gap: "4px" }}>
-            <span>🔒</span>
-            <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>Only me</span>
+        {/* Priority */}
+        {cols.priority && (
+          <div style={{ padding: "0 6px" }} onClick={e => e.stopPropagation()}>
+            <select
+              value={task.priority} onChange={e => onUpdate(task, { priority: e.target.value })}
+              title="Priority"
+              style={{ ...cellSelect, color: PRIORITY_COLORS[task.priority] ?? "var(--text-muted)", textTransform: "capitalize" }}
+            >
+              {["urgent", "high", "medium", "low", "none"].map(p => <option key={p} value={p}>{p === "none" ? "No priority" : p}</option>)}
+            </select>
           </div>
         )}
 
+        {/* Status */}
+        {cols.status && (
+          <div style={{ padding: "0 6px" }} onClick={e => e.stopPropagation()}>
+            <select
+              value={task.status} onChange={e => onUpdate(task, { status: e.target.value })}
+              title="Status"
+              style={{ ...cellSelect, color: STATUS_COLORS[task.status] ?? "var(--text-muted)" }}
+            >
+              {Object.entries(STATUS_LABELS).map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+            </select>
+          </div>
+        )}
+
+        {/* Custom fields — values live in tasks.custom_fields under the column's name */}
+        {customFields.map(name => (
+          <div key={name} style={{ padding: "0 8px", minWidth: 0 }}>
+            <CustomFieldCell
+              value={fieldText(task.customFields?.[name])}
+              onSave={v => onUpdate(task, { customFields: { ...(task.customFields ?? {}), [name]: v } })}
+            />
+          </div>
+        ))}
+
         {/* More */}
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "center" }}>
-          {hovered && (
-            <button style={{ background: "none", border: "none", cursor: "pointer", color: "var(--text-muted)", fontSize: "13px", padding: 0 }}>···</button>
-          )}
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "center", visibility: hovered || isActive ? "visible" : "hidden" }}>
+          <RowMenu task={task} onAction={a => onRowAction(task, a)} />
         </div>
       </div>
 
@@ -880,8 +1061,10 @@ function TaskRow({
           addingSubtaskFor={addingSubtaskFor}
           setAddingSubtaskFor={setAddingSubtaskFor}
           onAddSubtask={onAddSubtask}
-          selected={selected} onToggleSelect={onToggleSelect} anySelected={anySelected}
+          selected={selectedIds.has(sub.id)} selectedIds={selectedIds}
+          onToggleSelect={onToggleSelect} anySelected={anySelected}
           activeTaskId={activeTaskId}
+          customFields={customFields} onUpdate={onUpdate} onRowAction={onRowAction}
         />
       ))}
     </>
@@ -972,9 +1155,8 @@ function buildGroups(tasks: Task[], groupBy: GroupBy, sections: Section[]): Task
     return Array.from(map.values());
   }
   if (groupBy === "status") {
-    const labels: Record<string, string> = { not_started: "Not started", in_progress: "In progress", completed: "Completed" };
-    return ["not_started", "in_progress", "completed"].map(s => ({
-      key: s, label: labels[s] ?? s, tasks: tasks.filter(t => t.status === s),
+    return ["not_started", "in_progress", "blocked", "completed"].map(s => ({
+      key: s, label: STATUS_LABELS[s] ?? s, tasks: tasks.filter(t => t.status === s),
     })).filter(g => g.tasks.length > 0);
   }
   return [{ key: "all", label: "All tasks", tasks }];
@@ -991,7 +1173,14 @@ export function ProjectListView({
   const [sortDir, setSortDir] = useState<"asc" | "desc">("asc");
   const [groupBy, setGroupBy] = useState<GroupBy>("section");
   const [filters, setFilters] = useState<Filters>({ priorities: [], dueDates: [], hiddenSections: [], assignees: [], completion: "all" });
-  const [cols, setCols] = useState<ColVis>({ dueDate: true, collaborators: true, projects: true, visibility: true });
+  const [cols, setCols] = useState<ColVis>({ dueDate: true, collaborators: true, projects: true, priority: true, status: true });
+  const [showOptions, setShowOptions] = useState(false);
+  const [search, setSearch] = useState("");
+  // Project-level custom field columns (project_settings.custom_fields).
+  const [customFieldNames, setCustomFieldNames] = useState<string[]>([]);
+  const [hiddenCustom, setHiddenCustom] = useState<string[]>([]);
+  const [customFieldError, setCustomFieldError] = useState("");
+  const [listError, setListError] = useState("");
 
   // Section / task management
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
@@ -1030,6 +1219,39 @@ export function ProjectListView({
   }, []);
 
   useEffect(() => {
+    apiFetch(`/api/pm/projects/${projectId}/settings`)
+      .then(r => r.json())
+      .then((d: { settings?: { customFields?: string[] } | null }) => setCustomFieldNames(d.settings?.customFields ?? []))
+      .catch(() => {});
+  }, [projectId]);
+
+  // A failed write must say so — a control that silently does nothing is the bug.
+  const reportError = useCallback(async (res: Response, fallback: string) => {
+    if (res.ok) return false;
+    const d = await res.json().catch(() => ({})) as { error?: string };
+    setListError(d.error ?? fallback);
+    setTimeout(() => setListError(""), 5000);
+    return true;
+  }, []);
+
+  const saveCustomFields = useCallback(async (names: string[]) => {
+    setCustomFieldError("");
+    const res = await apiFetch(`/api/pm/projects/${projectId}/settings`, {
+      method: "PATCH", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ customFields: names }),
+    });
+    const d = await res.json().catch(() => ({})) as { settings?: { customFields?: string[] }; error?: string };
+    if (!res.ok) { setCustomFieldError(d.error ?? "Could not save the column"); return; }
+    setCustomFieldNames(d.settings?.customFields ?? names);
+  }, [projectId]);
+
+  const addCustomField = useCallback((name: string) => {
+    if (customFieldNames.some(n => n.toLowerCase() === name.toLowerCase())) { setCustomFieldError("That column already exists"); return; }
+    saveCustomFields([...customFieldNames, name]);
+    setHiddenCustom(h => h.filter(n => n !== name));
+  }, [customFieldNames, saveCustomFields]);
+
+  useEffect(() => {
     apiFetch("/api/pm/preferences")
       .then(r => r.json())
       .then((d: { preferences?: { hiddenSections?: string[] } }) => {
@@ -1054,19 +1276,49 @@ export function ProjectListView({
       method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ taskIds, action, value }),
     });
+    if (await reportError(res, "Bulk action failed")) return;
     const data = await res.json() as { tasks?: Task[] };
-    if (data.tasks) {
-      const updMap = new Map(data.tasks.map(t => [t.id, t]));
-      setTasks(tasks.map(t => updMap.has(t.id) ? { ...t, ...updMap.get(t.id) } : t));
+    const updMap = new Map((data.tasks ?? []).map(t => [t.id, t]));
+    // Bulk assign replaces the primary assignee; show who it is now.
+    const assignee = action === 'assign' ? orgUsers.find(u => u.id === value) : undefined;
+    const merge = (t: Task): Task => {
+      const u = updMap.get(t.id);
+      if (!u) return t;
+      const next = { ...t, ...u };
+      if (assignee) next.assignees = [assignee, ...(t.assignees ?? []).filter(a => a.id !== assignee.id && a.id !== t.assigneeId)];
+      return next;
+    };
+    if (action === 'delete') {
+      setTasks(tasks.filter(t => !selectedTaskIds.has(t.id)));
+      setSubtaskCache(prev => {
+        const next = { ...prev };
+        for (const k of Object.keys(next)) next[k] = next[k]!.filter(t => !selectedTaskIds.has(t.id));
+        return next;
+      });
+    } else {
+      setTasks(tasks.map(merge));
+      setSubtaskCache(prev => {
+        const next = { ...prev };
+        for (const k of Object.keys(next)) next[k] = next[k]!.map(merge);
+        return next;
+      });
     }
-    if (action === 'delete') setTasks(tasks.filter(t => !selectedTaskIds.has(t.id)));
     setSelectedTaskIds(new Set());
-  }, [selectedTaskIds, tasks, setTasks]);
+  }, [selectedTaskIds, tasks, setTasks, reportError, orgUsers]);
 
-  const gridCols = buildGridCols(cols);
+  const visibleCustom = customFieldNames.filter(n => !hiddenCustom.includes(n));
+  const gridCols = buildGridCols(cols, visibleCustom);
 
   const topLevel = tasks.filter(t => !t.parentTaskId);
-  const filtered = applyFilters(topLevel, filters);
+  const q = search.trim().toLowerCase();
+  // 🔍 matches the task's name, its labels, or any loaded subtask's name.
+  const searched = q
+    ? topLevel.filter(t =>
+        t.title.toLowerCase().includes(q)
+        || t.labels?.some(l => l.toLowerCase().includes(q))
+        || (subtaskCache[t.id] ?? []).some(st => st.title.toLowerCase().includes(q)))
+    : topLevel;
+  const filtered = applyFilters(searched, filters);
   const sorted = applySort(filtered, sortField, sortDir);
   const allGroups = buildGroups(sorted, groupBy, sections);
   const groups = filters.hiddenSections.length > 0 && groupBy === "section"
@@ -1094,48 +1346,117 @@ export function ProjectListView({
     }
   }, [expandedTasks, subtaskCache, projectId]);
 
-  const addTask = useCallback(async (sectionId: string | null) => {
+  /*
+   * The group decides what the new task gets: its section (null for "(No
+   * section)", which the API now accepts), or — grouped by priority, status
+   * or assignee — that value, with the section left to the server.
+   */
+  const addTask = useCallback(async (group: TaskGroup) => {
     if (!newTaskTitle.trim()) { setAddingInSection(null); return; }
+    const body: Record<string, unknown> = { projectId, title: newTaskTitle.trim() };
+    if (groupBy === "section") body.sectionId = group.sectionId ?? null;
+    else if (groupBy === "priority") body.priority = group.key;
+    else if (groupBy === "status") body.status = group.key;
+    else if (groupBy === "assignee" && group.key !== "__unassigned__") body.assigneeId = group.key;
     const res = await apiFetch("/api/pm/tasks", {
       method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ projectId, sectionId, title: newTaskTitle.trim() }),
+      body: JSON.stringify(body),
     });
+    if (await reportError(res, "Could not add the task")) return;
     const d = await res.json() as { task?: Task };
     if (d.task) setTasks([d.task, ...tasks]);
     setNewTaskTitle(""); setAddingInSection(null);
-  }, [newTaskTitle, projectId, tasks, setTasks]);
+  }, [newTaskTitle, projectId, tasks, setTasks, groupBy, reportError]);
 
   const addSubtask = useCallback(async (parentId: string, title: string) => {
     const res = await apiFetch("/api/pm/tasks", {
       method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ projectId, parentTaskId: parentId, title }),
     });
+    if (await reportError(res, "Could not add the subtask")) return;
     const d = await res.json() as { task?: Task };
     if (d.task) {
       setSubtaskCache(prev => ({ ...prev, [parentId]: [...(prev[parentId] ?? []), d.task!] }));
       setTasks(tasks.map(t => t.id === parentId ? { ...t, subtaskCount: (t.subtaskCount ?? 0) + 1 } : t));
       setExpandedTasks(prev => ({ ...prev, [parentId]: true }));
     }
-  }, [projectId, tasks, setTasks]);
+  }, [projectId, tasks, setTasks, reportError]);
 
-  const toggleComplete = useCallback(async (task: Task) => {
-    if (task.status === "completed") {
-      await apiFetch(`/api/pm/tasks/${task.id}/reopen`, { method: "POST" });
-    } else {
-      await apiFetch(`/api/pm/tasks/${task.id}/complete`, { method: "POST" });
-    }
-    const upd = (t: Task): Task => t.id === task.id ? {
-      ...t,
-      status: t.status === "completed" ? "not_started" : "completed",
-      completedAt: t.status === "completed" ? null : new Date().toISOString(),
-    } : t;
-    setTasks(tasks.map(upd));
+  /** Replace a task wherever it is shown — top level or a loaded subtask list. */
+  const applyTask = useCallback((id: string, fn: (t: Task) => Task) => {
+    setTasks(tasks.map(t => t.id === id ? fn(t) : t));
     setSubtaskCache(prev => {
       const next = { ...prev };
-      for (const k of Object.keys(next)) next[k] = next[k]!.map(upd);
+      for (const k of Object.keys(next)) next[k] = next[k]!.map(t => t.id === id ? fn(t) : t);
       return next;
     });
   }, [tasks, setTasks]);
+
+  const toggleComplete = useCallback(async (task: Task) => {
+    const action = task.status === "completed" ? "reopen" : "complete";
+    const res = await apiFetch(`/api/pm/tasks/${task.id}/${action}`, { method: "POST" });
+    if (await reportError(res, `Could not ${action} the task`)) return;
+    // The server decides where a reopened task goes (not started / in progress, and its column).
+    const d = await res.json().catch(() => ({})) as { task?: Partial<Task> };
+    applyTask(task.id, t => ({ ...t, ...(d.task ?? {
+      status: action === "complete" ? "completed" : "not_started",
+      completedAt: action === "complete" ? new Date().toISOString() : null,
+    }) }));
+  }, [applyTask, reportError]);
+
+  const updateTask = useCallback(async (task: Task, patch: Partial<Task>) => {
+    applyTask(task.id, t => ({ ...t, ...patch }));
+    const res = await apiFetch(`/api/pm/tasks/${task.id}`, {
+      method: "PATCH", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(patch),
+    });
+    if (await reportError(res, "Could not save the change")) {
+      applyTask(task.id, () => task);
+      return;
+    }
+    const d = await res.json().catch(() => ({})) as { task?: Partial<Task> };
+    if (d.task) applyTask(task.id, t => ({ ...t, ...d.task }));
+  }, [applyTask, reportError]);
+
+  const rowAction = useCallback(async (task: Task, action: RowAction) => {
+    if (action === "open") { onTaskClick(task.id); return; }
+    if (action === "toggle") { await toggleComplete(task); return; }
+    if (action === "copy") {
+      const url = taskUrl(projectId, task.id);
+      try { await navigator.clipboard.writeText(url); setListError("Link copied"); }
+      catch { window.prompt("Copy this link:", url); }
+      setTimeout(() => setListError(""), 2000);
+      return;
+    }
+    if (action === "duplicate") {
+      const res = await apiFetch(`/api/pm/tasks/${task.id}/duplicate`, { method: "POST" });
+      if (await reportError(res, "Could not duplicate the task")) return;
+      const d = await res.json() as { task?: Task };
+      if (!d.task) return;
+      if (task.parentTaskId) {
+        setSubtaskCache(prev => ({ ...prev, [task.parentTaskId!]: [...(prev[task.parentTaskId!] ?? []), d.task!] }));
+        setTasks(tasks.map(t => t.id === task.parentTaskId ? { ...t, subtaskCount: (t.subtaskCount ?? 0) + 1 } : t));
+      } else {
+        setTasks([...tasks, d.task]);
+      }
+      return;
+    }
+    if (action === "delete") {
+      if (!confirm(`Delete "${task.title}"? Its subtasks are deleted with it.`)) return;
+      const res = await apiFetch(`/api/pm/tasks/${task.id}`, { method: "DELETE" });
+      if (await reportError(res, "Could not delete the task")) return;
+      setTasks(tasks
+        .filter(t => t.id !== task.id && t.parentTaskId !== task.id)
+        .map(t => t.id === task.parentTaskId ? { ...t, subtaskCount: Math.max(0, (t.subtaskCount ?? 1) - 1) } : t));
+      setSubtaskCache(prev => {
+        const next = { ...prev };
+        for (const k of Object.keys(next)) next[k] = next[k]!.filter(t => t.id !== task.id);
+        delete next[task.id];
+        return next;
+      });
+      setSelectedTaskIds(prev => { const n = new Set(prev); n.delete(task.id); return n; });
+    }
+  }, [onTaskClick, toggleComplete, projectId, reportError, tasks, setTasks]);
 
   // Section management
   const startRename = (section: Section) => {
@@ -1197,11 +1518,30 @@ export function ProjectListView({
         onAddTask={() => {
           const first = groups[0];
           if (first) { setCollapsed(c => ({ ...c, [first.key]: false })); setAddingInSection(first.key); }
+          else if (groupBy !== "section") setGroupBy("section");
         }}
+        showOptions={showOptions} setShowOptions={setShowOptions}
+        search={search} onSearch={setSearch}
+        customFields={customFieldNames} hiddenCustom={hiddenCustom}
+        onToggleCustom={name => setHiddenCustom(h => h.includes(name) ? h.filter(n => n !== name) : [...h, name])}
+        onAddCustomField={addCustomField}
+        onRemoveCustomField={name => saveCustomFields(customFieldNames.filter(n => n !== name))}
+        customFieldError={customFieldError}
       />
 
+      {listError && (
+        <div role="status" style={{ padding: "6px 16px", fontSize: "12.5px", background: listError === "Link copied" ? "var(--accent-subtle, #eff6ff)" : "#fef2f2", color: listError === "Link copied" ? "var(--accent)" : "#dc2626", borderBottom: "1px solid var(--border)" }}>
+          {listError}
+        </div>
+      )}
+
       {/* Column headers (sticky at top of scroll area) */}
-      <ColumnHeader gridCols={gridCols} cols={cols} sortField={sortField} sortDir={sortDir} onSort={toggleSort} />
+      <ColumnHeader gridCols={gridCols} cols={cols} sortField={sortField} sortDir={sortDir} onSort={toggleSort}
+        customFields={visibleCustom} onAddColumn={() => setShowOptions(true)} />
+
+      {q && groups.every(g => g.tasks.length === 0) && (
+        <div style={{ padding: "16px", fontSize: "13px", color: "var(--text-muted)" }}>No tasks match “{search}”.</div>
+      )}
 
       {/* Scrollable body */}
       <div style={{ flex: 1, overflowY: "auto" }}>
@@ -1301,9 +1641,13 @@ export function ProjectListView({
                       setAddingSubtaskFor={setAddingSubtaskFor}
                       onAddSubtask={addSubtask}
                       selected={selectedTaskIds.has(task.id)}
+                      selectedIds={selectedTaskIds}
                       onToggleSelect={toggleSelect}
                       anySelected={selectedTaskIds.size > 0}
                       activeTaskId={activeTaskId}
+                      customFields={visibleCustom}
+                      onUpdate={updateTask}
+                      onRowAction={rowAction}
                     />
                   ))}
 
@@ -1316,13 +1660,13 @@ export function ProjectListView({
                       <input
                         autoFocus value={newTaskTitle} onChange={e => setNewTaskTitle(e.target.value)}
                         onKeyDown={e => {
-                          if (e.key === "Enter") addTask(group.sectionId ?? null);
+                          if (e.key === "Enter") addTask(group);
                           if (e.key === "Escape") { setAddingInSection(null); setNewTaskTitle(""); }
                         }}
                         placeholder="Task name… (Enter to add)"
                         style={{ flex: 1, padding: "4px 8px", border: "1px solid var(--accent)", borderRadius: "4px", fontSize: "13px", background: "var(--bg)", color: "var(--text-primary)", outline: "none" }}
                       />
-                      <button onClick={() => addTask(group.sectionId ?? null)} style={{ padding: "4px 10px", background: "var(--accent)", color: "white", border: "none", borderRadius: "4px", fontSize: "12px", cursor: "pointer" }}>Add</button>
+                      <button onClick={() => addTask(group)} style={{ padding: "4px 10px", background: "var(--accent)", color: "white", border: "none", borderRadius: "4px", fontSize: "12px", cursor: "pointer" }}>Add</button>
                       <button onClick={() => { setAddingInSection(null); setNewTaskTitle(""); }} style={{ padding: "4px 8px", background: "none", border: "none", color: "var(--text-muted)", cursor: "pointer", fontSize: "16px" }}>×</button>
                     </div>
                   ) : (

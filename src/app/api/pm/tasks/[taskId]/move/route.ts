@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { db } from '@/lib/db';
 import { tasks, sections } from '@/lib/db/schema';
 import { requireUser } from '@/lib/auth/session';
+import { requireTaskWriteForTask } from '@/lib/pm/access';
 import { logActivity } from '@/lib/activity';
 import { pusherServer, projectChannel } from '@/lib/pusher/server';
 import { needsRebalance, rebalancePositions } from '@/lib/ordering';
@@ -10,6 +11,8 @@ import { eq, and, isNull, asc } from 'drizzle-orm';
 export async function POST(req: NextRequest, { params }: { params: Promise<{ taskId: string }> }) {
   const user = await requireUser();
   const { taskId } = await params;
+  const denied = await requireTaskWriteForTask(user, taskId);
+  if (denied) return denied;
   const { sectionId, position } = await req.json();
   const [existing] = await db.select().from(tasks)
     .where(and(eq(tasks.id, taskId), eq(tasks.orgId, user.orgId), isNull(tasks.deletedAt)));

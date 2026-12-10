@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
-import { and, desc, eq, ilike } from "drizzle-orm";
+import { and, desc, eq, ilike, isNull } from "drizzle-orm";
+import { assignedTo } from "@/lib/pm/assignees";
 import { db } from "@/lib/db";
 import { projects, tasks, users } from "@/lib/db/schema";
 import { getCurrentUser } from "@/lib/auth/session";
@@ -123,7 +124,7 @@ export async function GET(req: NextRequest) {
       .select(columns)
       .from(tasks)
       .innerJoin(projects, eq(projects.id, tasks.projectId))
-      .where(and(eq(tasks.orgId, me.orgId), eq(tasks.assigneeId, person.id)))
+      .where(and(eq(tasks.orgId, me.orgId), isNull(tasks.deletedAt), assignedTo(person.id, me.orgId)))
       .orderBy(desc(tasks.createdAt))
       .limit(25);
   } else {

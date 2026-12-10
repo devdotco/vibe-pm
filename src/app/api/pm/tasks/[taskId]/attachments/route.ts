@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { db } from '@/lib/db';
 import { taskAttachments, tasks } from '@/lib/db/schema';
 import { requireUser } from '@/lib/auth/session';
+import { requireTaskWriteForTask } from '@/lib/pm/access';
 import { logActivity } from '@/lib/activity';
 import { eq, and } from 'drizzle-orm';
 
@@ -16,6 +17,8 @@ export async function GET(_req: NextRequest, { params }: { params: Promise<{ tas
 export async function POST(req: NextRequest, { params }: { params: Promise<{ taskId: string }> }) {
   const user = await requireUser();
   const { taskId } = await params;
+  const denied = await requireTaskWriteForTask(user, taskId);
+  if (denied) return denied;
   const [task] = await db.select().from(tasks).where(and(eq(tasks.id, taskId), eq(tasks.orgId, user.orgId)));
   if (!task) return NextResponse.json({ error: 'Not found' }, { status: 404 });
   const body = await req.json().catch(() => null);

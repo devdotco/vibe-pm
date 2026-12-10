@@ -9,6 +9,8 @@ import { rateLimit } from "@/lib/rate-limit";
 import { apiUser, badRequest, notFound, StartFormSchema, zodError } from "@/lib/forms/api";
 import { createDraftSubmission, createTaskForForm, getTemplate } from "@/lib/forms/service";
 import { resolveCrmRefs } from "@/lib/forms/crm-refs";
+import { requireTaskWrite } from "@/lib/pm/access";
+import { onTaskCreated } from "@/lib/pm/task-events";
 
 /**
  * Start a form: from the Forms menu this creates the task the form belongs to;
@@ -52,6 +54,8 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ for
   const [project] = await db.select({ id: projects.id, name: projects.name }).from(projects)
     .where(and(eq(projects.id, projectId), eq(projects.orgId, user.orgId))).limit(1);
   if (!project) return notFound("Project not found");
+  const denied = await requireTaskWrite(user, projectId);
+  if (denied) return denied;
 
   // An explicit null means "no section"; undefined means "use the form's default if it is in this project".
   let sectionId: string | null = input.sectionId === undefined
@@ -89,6 +93,8 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ for
   // Auto-attach is deliberately not run: this task was created FOR a form.
   dispatchEvent({ eventType: "task.created", orgId: user.orgId, projectId, taskId: task.id, triggeredBy: user.id, data: { title: task.title } });
   pusherServer.trigger(projectChannel(projectId, user.orgId), "task.created", { task }).catch(() => {});
+  // Notifications and the project's "task created" automations, as for any new task.
+  await onTaskCreated(task, { actorId: user.id, actorName: user.name }, assigneeId ? [assigneeId] : []);
 
   return NextResponse.json({ submission, task }, { status: 201 });
 }
