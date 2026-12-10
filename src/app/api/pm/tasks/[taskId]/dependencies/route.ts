@@ -68,5 +68,21 @@ export async function GET(_req: NextRequest, { params }: { params: Promise<{ tas
     .where(and(eq(tasks.id, taskId), eq(tasks.orgId, user.orgId), isNull(tasks.deletedAt))).limit(1);
   if (!task) return NextResponse.json({ error: 'Task not found' }, { status: 404 });
   const dependencies = await enriched(user.orgId, and(eq(taskDependencies.taskId, taskId), eq(taskDependencies.orgId, user.orgId)));
-  return NextResponse.json({ dependencies });
+  // The other direction: tasks waiting on this one ("Blocks …" in the panel).
+  const blocking = await db.select({
+    id: taskDependencies.id,
+    taskId: taskDependencies.taskId,
+    dependsOnTaskId: taskDependencies.dependsOnTaskId,
+    type: taskDependencies.type,
+    title: tasks.title,
+    status: tasks.status,
+    dueDate: tasks.dueDate,
+    projectId: tasks.projectId,
+    projectName: projects.name,
+  })
+    .from(taskDependencies)
+    .innerJoin(tasks, and(eq(tasks.id, taskDependencies.taskId), eq(tasks.orgId, user.orgId), isNull(tasks.deletedAt)))
+    .leftJoin(projects, and(eq(projects.id, tasks.projectId), eq(projects.orgId, user.orgId)))
+    .where(and(eq(taskDependencies.dependsOnTaskId, taskId), eq(taskDependencies.orgId, user.orgId)));
+  return NextResponse.json({ dependencies, blocking });
 }

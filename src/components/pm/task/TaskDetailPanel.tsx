@@ -6,7 +6,8 @@ import { PrioritySelect } from "@/components/pm/PriorityBadge";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { formatDistanceToNow, parseISO, isValid } from "date-fns";
-import { apiFetch as baseApiFetch } from "@/lib/base-path";
+import { apiFetch as baseApiFetch, withBase } from "@/lib/base-path";
+import { StatusBadge } from "@/components/pm/StatusBadge";
 import { getPusherClient } from "@/lib/pusher/client";
 import { getOrgUsers, getOrgProjects, getCurrentUserId } from "@/lib/pm-lookups";
 import { TaskFormsPanel } from "@/components/pm/forms/TaskFormsPanel";
@@ -265,6 +266,7 @@ interface Task {
   labels: string[]; projectId: string; sourceMessageId: string | null; sourceChannelId: string | null;
   completedAt: string | null; parentTaskId: string | null;
   estimatedMinutes: number | null; actualMinutes: number | null;
+  isMilestone?: boolean;
 }
 interface FeedItem {
   id: string; _type: "activity" | "comment"; content?: string; action?: string;
@@ -280,7 +282,9 @@ interface Assignee {
 }
 interface Dependency {
   id: string; taskId: string; dependsOnTaskId: string; type: string;
+  title?: string | null; status?: string | null; projectName?: string | null; projectId?: string | null;
 }
+interface TaskSearchResult { task: { id: string; title: string; status: string; projectId: string }; projectName: string }
 interface Attachment {
   id: string; filename: string; fileType: string; fileSize: number | null; url: string; createdAt: string;
 }
@@ -292,6 +296,12 @@ const ACTION_LABELS: Record<string, (a: { oldValue?: string | null; newValue?: s
   assigned: (a) => `assigned this to ${a.newValue}`,
   completed: () => "marked as completed",
   reopened: () => "reopened this task",
+  marked_milestone: () => "marked this as a milestone",
+  unmarked_milestone: () => "unmarked this as a milestone",
+  unassigned: () => "removed an assignee",
+  label_added: (a) => `added label ${a.newValue}`,
+  label_removed: (a) => `removed label ${a.oldValue}`,
+  deleted: () => "deleted this task",
   title_changed: () => "updated the title",
   commented: () => "commented",
   due_date_set: (a) => `set due date to ${a.newValue}`,
@@ -427,8 +437,15 @@ export function TaskDetailPanel({ taskId, onClose, onChanged }: { taskId: string
   const [showLabelInput, setShowLabelInput] = useState(false);
   const [newLabel, setNewLabel] = useState("");
   const [showDepInput, setShowDepInput] = useState(false);
-  const [depTaskId, setDepTaskId] = useState("");
+  const [depQuery, setDepQuery] = useState("");
+  const [depResults, setDepResults] = useState<TaskSearchResult[]>([]);
+  const [depSearching, setDepSearching] = useState(false);
+  const [depError, setDepError] = useState("");
   const [depType, setDepType] = useState("finish_to_start");
+  const [blocking, setBlocking] = useState<Dependency[]>([]);
+  const [showActions, setShowActions] = useState(false);
+  const [actionMsg, setActionMsg] = useState("");
+  const actionsRef = useRef<HTMLDivElement>(null);
   const [customFields, setCustomFields] = useState<Record<string, string>>({});
   const [customFieldsExpanded, setCustomFieldsExpanded] = useState(false);
   const [addingField, setAddingField] = useState(false);
@@ -481,6 +498,7 @@ export function TaskDetailPanel({ taskId, onClose, onChanged }: { taskId: string
       setSubtasks(d.subtasks ?? []);
       setAssignees(d.assignees ?? []);
       setDependencies(d.dependencies ?? []);
+      setBlocking(d.blocking ?? []);
       setAttachments(d.attachments ?? []);
     }).catch(() => {});
   }, [taskId]);
@@ -506,6 +524,30 @@ export function TaskDetailPanel({ taskId, onClose, onChanged }: { taskId: string
     document.addEventListener("mousedown", h);
     return () => document.removeEventListener("mousedown", h);
   }, [showAssigneePicker]);
+
+  useEffect(() => {
+    if (!showActions) return;
+    const h = (e: MouseEvent) => { if (actionsRef.current && !actionsRef.current.contains(e.target as Node)) setShowActions(false); };
+    document.addEventListener("mousedown", h);
+    return () => document.removeEventListener("mousedown", h);
+  }, [showActions]);
+
+  // Dependency picker: search the org's tasks by title (and show their project).
+  useEffect(() => {
+    if (!showDepInput) return;
+    const q = depQuery.trim();
+    if (q.length < 2) { setDepResults([]); return; }
+    let cancelled = false;
+    setDepSearching(true);
+    const t = setTimeout(() => {
+      baseApiFetch(`/api/pm/search?type=tasks&q=${encodeURIComponent(q)}`)
+        .then(r => r.json())
+        .then((d: { results?: TaskSearchResult[] }) => { if (!cancelled) setDepResults(d.results ?? []); })
+        .catch(() => { if (!cancelled) setDepResults([]); })
+        .finally(() => { if (!cancelled) setDepSearching(false); });
+    }, 200);
+    return () => { cancelled = true; clearTimeout(t); };
+  }, [depQuery, showDepInput]);
 
   useEffect(() => {
     if (!showMoveProjectPicker) return;
@@ -654,8 +696,48 @@ export function TaskDetailPanel({ taskId, onClose, onChanged }: { taskId: string
       );
       if (!ok) return;
     }
-    await apiFetch(`/api/pm/tasks/${taskId}/complete`, { method: "POST" });
-    setTask(t => t ? { ...t, status: "completed", completedAt: new Date().toISOString() } : t);
+    // Unchecking reopens: back to not started / in progress, completed_at
+    // cleared and a "reopened" activity row — all decided by /reopen.
+    const action = task.status === "completed" ? "reopen" : "complete";
+    const res = await apiFetch(`/api/pm/tasks/${taskId}/${action}`, { method: "POST" });
+    const d = await res.json().catch(() => ({}));
+    if (!res.ok) { flash(d.error ?? `Could not ${action} this task`); return; }
+    if (d.task) setTask(t => t ? { ...t, ...d.task } : t);
+    apiFetch(`/api/pm/tasks/${taskId}/activity`).then(r => r.json()).then(d => setFeed(d.feed ?? [])).catch(() => {});
+  };
+
+  const flash = (msg: string) => {
+    setActionMsg(msg);
+    setTimeout(() => setActionMsg(""), 3000);
+  };
+
+  const duplicateTask = async () => {
+    setShowActions(false);
+    const res = await apiFetch(`/api/pm/tasks/${taskId}/duplicate`, { method: "POST" });
+    const d = await res.json().catch(() => ({}));
+    flash(res.ok ? `Created “${d.task?.title ?? "copy"}”` : d.error ?? "Could not duplicate this task");
+  };
+
+  const copyLink = async () => {
+    setShowActions(false);
+    if (!task) return;
+    const url = `${window.location.origin}${withBase(`/projects/${task.projectId}?task=${taskId}`)}`;
+    try { await navigator.clipboard.writeText(url); flash("Link copied"); }
+    catch { window.prompt("Copy this link:", url); }
+  };
+
+  const toggleMilestone = () => {
+    setShowActions(false);
+    if (!task) return;
+    save({ isMilestone: !task.isMilestone });
+  };
+
+  const deleteTask = async () => {
+    setShowActions(false);
+    if (!task || !confirm(`Delete "${task.title}"? Its subtasks are deleted with it.`)) return;
+    const res = await apiFetch(`/api/pm/tasks/${taskId}`, { method: "DELETE" });
+    if (!res.ok) { const d = await res.json().catch(() => ({})); flash(d.error ?? "Could not delete this task"); return; }
+    onClose();
   };
 
   const addLabel = async () => {
@@ -670,11 +752,30 @@ export function TaskDetailPanel({ taskId, onClose, onChanged }: { taskId: string
     save({ labels: task.labels.filter(l => l !== label) });
   };
 
-  const addDependency = async () => {
-    if (!depTaskId.trim()) return;
-    const res = await apiFetch(`/api/pm/tasks/${taskId}/dependencies`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ dependsOnTaskId: depTaskId.trim(), type: depType }) });
-    const d = await res.json();
-    if (d.dependency) { setDependencies(prev => [...prev, d.dependency]); setDepTaskId(""); setShowDepInput(false); }
+  /*
+   * "Waiting on X": this task depends on X. "Blocks X": X depends on this task,
+   * so the edge is written on X.
+   */
+  const addDependency = async (other: TaskSearchResult) => {
+    setDepError("");
+    const blocks = depType === "blocks";
+    const res = await apiFetch(`/api/pm/tasks/${blocks ? other.task.id : taskId}/dependencies`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ dependsOnTaskId: blocks ? taskId : other.task.id, type: "finish_to_start" }),
+    });
+    const d = await res.json().catch(() => ({}));
+    if (!res.ok || !d.dependency) { setDepError(d.error ?? "Could not add the dependency"); return; }
+    const row: Dependency = { ...d.dependency, title: other.task.title, status: other.task.status, projectName: other.projectName, projectId: other.task.projectId };
+    if (blocks) setBlocking(prev => prev.some(x => x.id === row.id) ? prev : [...prev, row]);
+    else setDependencies(prev => prev.some(x => x.id === row.id) ? prev : [...prev, row]);
+    setDepQuery(""); setDepResults([]); setShowDepInput(false);
+  };
+
+  const removeDependency = async (dep: Dependency, blocks: boolean) => {
+    const res = await apiFetch(`/api/pm/tasks/${blocks ? dep.taskId : taskId}/dependencies/${dep.id}`, { method: "DELETE" });
+    if (!res.ok) { const d = await res.json().catch(() => ({})); setDepError(d.error ?? "Could not remove the dependency"); return; }
+    if (blocks) setBlocking(prev => prev.filter(x => x.id !== dep.id));
+    else setDependencies(prev => prev.filter(x => x.id !== dep.id));
   };
 
   const saveCustomField = async (key: string, value: string) => {
@@ -837,8 +938,9 @@ export function TaskDetailPanel({ taskId, onClose, onChanged }: { taskId: string
         <div style={{ display: "flex", alignItems: "center", gap: "10px", padding: "16px 20px", borderBottom: "1px solid var(--border)", flexShrink: 0 }}>
           <input type="checkbox" checked={task.status === "completed"} onChange={complete}
             style={{ width: "16px", height: "16px", accentColor: "var(--positive)", cursor: "pointer", flexShrink: 0 }} />
+          {task.isMilestone && <span title="Milestone" style={{ fontSize: "14px", flexShrink: 0 }}>🏁</span>}
           <input value={task.title} onChange={e => save({ title: e.target.value })}
-            style={{ flex: 1, border: "none", background: "transparent", fontSize: "16px", fontWeight: 600, color: "var(--text-primary)", outline: "none" }} />
+            style={{ flex: 1, minWidth: 0, border: "none", background: "transparent", fontSize: "16px", fontWeight: 600, color: "var(--text-primary)", outline: "none" }} />
           <button
             onClick={async () => {
               const method = watching ? "DELETE" : "POST";
@@ -885,8 +987,39 @@ export function TaskDetailPanel({ taskId, onClose, onChanged }: { taskId: string
               </div>
             )}
           </div>
+          <div ref={actionsRef} style={{ position: "relative", flexShrink: 0 }}>
+            <button
+              onClick={() => setShowActions(v => !v)}
+              title="Task actions"
+              style={{ background: "none", border: "1px solid var(--border)", borderRadius: "6px", cursor: "pointer", color: "var(--text-muted)", fontSize: "13px", padding: "3px 8px" }}
+            >···</button>
+            {showActions && (
+              <div style={{ position: "absolute", top: "calc(100% + 4px)", right: 0, zIndex: 200, background: "var(--bg-elevated)", border: "1px solid var(--border)", borderRadius: "8px", boxShadow: "0 8px 24px rgba(0,0,0,0.2)", width: "200px", padding: "4px" }}>
+                {[
+                  { label: task.isMilestone ? "Unmark as milestone" : "Mark as milestone", onClick: toggleMilestone },
+                  { label: "Duplicate task", onClick: duplicateTask },
+                  { label: "Copy link", onClick: copyLink },
+                ].map(i => (
+                  <button key={i.label} onClick={i.onClick}
+                    style={{ display: "block", width: "100%", textAlign: "left", padding: "8px 10px", background: "none", border: "none", cursor: "pointer", fontSize: "13px", color: "var(--text-primary)", borderRadius: "4px" }}
+                    onMouseEnter={e => (e.currentTarget.style.background = "var(--panel-hover)")}
+                    onMouseLeave={e => (e.currentTarget.style.background = "none")}
+                  >{i.label}</button>
+                ))}
+                <div style={{ borderTop: "1px solid var(--border)", margin: "4px 0" }} />
+                <button onClick={deleteTask}
+                  style={{ display: "block", width: "100%", textAlign: "left", padding: "8px 10px", background: "none", border: "none", cursor: "pointer", fontSize: "13px", color: "#ef4444", borderRadius: "4px" }}
+                  onMouseEnter={e => (e.currentTarget.style.background = "var(--panel-hover)")}
+                  onMouseLeave={e => (e.currentTarget.style.background = "none")}
+                >Delete task…</button>
+              </div>
+            )}
+          </div>
           <button onClick={onClose} style={{ background: "none", border: "none", cursor: "pointer", color: "var(--text-muted)", fontSize: "20px", lineHeight: 1, padding: "0 2px" }}>×</button>
         </div>
+        {actionMsg && (
+          <div role="status" style={{ padding: "6px 20px", fontSize: "12.5px", background: "var(--accent-subtle, #eff6ff)", color: "var(--accent)", borderBottom: "1px solid var(--border)" }}>{actionMsg}</div>
+        )}
 
         <div style={{ flex: 1, overflowY: "auto" }}>
           {/* Metadata grid */}
@@ -1137,30 +1270,59 @@ export function TaskDetailPanel({ taskId, onClose, onChanged }: { taskId: string
           <div style={{ padding: "14px 20px", borderBottom: "1px solid var(--border)" }}>
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: "8px" }}>
               {fieldLabel("Dependencies")}
-              <button onClick={() => setShowDepInput(v => !v)} style={{ fontSize: "11px", color: "var(--accent)", background: "none", border: "none", cursor: "pointer" }}>+ Add</button>
+              <button onClick={() => { setShowDepInput(v => !v); setDepError(""); }} style={{ fontSize: "11px", color: "var(--accent)", background: "none", border: "none", cursor: "pointer" }}>{showDepInput ? "Cancel" : "+ Add"}</button>
             </div>
-            {dependencies.length === 0 && !showDepInput && (
+            {dependencies.length === 0 && blocking.length === 0 && !showDepInput && (
               <div style={{ fontSize: "12px", color: "var(--text-muted)" }}>No dependencies.</div>
             )}
-            {dependencies.map(dep => (
-              <div key={dep.id} style={{ display: "flex", alignItems: "center", gap: "8px", padding: "3px 0", fontSize: "12px", color: "var(--text-secondary)" }}>
-                <span style={{ color: "var(--text-muted)" }}>{dep.type === "finish_to_start" ? "Waiting on" : "Blocks"}</span>
-                <span style={{ fontFamily: "monospace", fontSize: "11px" }}>{dep.dependsOnTaskId.slice(0, 8)}…</span>
-                <button onClick={async () => {
-                  await apiFetch(`/api/pm/tasks/${taskId}/dependencies/${dep.id}`, { method: "DELETE" });
-                  setDependencies(prev => prev.filter(d => d.id !== dep.id));
-                }} style={{ background: "none", border: "none", cursor: "pointer", color: "var(--text-muted)", fontSize: "12px", marginLeft: "auto" }}>×</button>
+            {[...dependencies.map(d => ({ dep: d, blocks: false })), ...blocking.map(d => ({ dep: d, blocks: true }))].map(({ dep, blocks }) => (
+              <div key={dep.id} style={{ display: "flex", alignItems: "center", gap: "8px", padding: "4px 0", fontSize: "12px", color: "var(--text-secondary)" }}>
+                <span style={{ color: "var(--text-muted)", flexShrink: 0, width: "70px" }}>{blocks ? "Blocks" : "Waiting on"}</span>
+                <a
+                  href={withBase(`/projects/${dep.projectId ?? task.projectId}?task=${blocks ? dep.taskId : dep.dependsOnTaskId}`)}
+                  style={{ color: "var(--text-primary)", textDecoration: "none", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", minWidth: 0, flex: 1, textDecorationLine: dep.status === "completed" ? "line-through" : "none" }}
+                  title={dep.projectName ? `${dep.title} — ${dep.projectName}` : dep.title ?? ""}
+                >
+                  {dep.title ?? "(deleted task)"}
+                  {dep.projectName && <span style={{ color: "var(--text-muted)" }}> · {dep.projectName}</span>}
+                </a>
+                {dep.status && <StatusBadge status={dep.status} />}
+                <button onClick={() => removeDependency(dep, blocks)} title="Remove dependency" style={{ background: "none", border: "none", cursor: "pointer", color: "var(--text-muted)", fontSize: "12px", flexShrink: 0 }}>×</button>
               </div>
             ))}
             {showDepInput && (
-              <div style={{ display: "flex", gap: "6px", marginTop: "6px", alignItems: "center" }}>
-                <select value={depType} onChange={e => setDepType(e.target.value)} style={{ padding: "4px 6px", border: "1px solid var(--border)", borderRadius: "4px", fontSize: "11px", background: "var(--bg)", color: "var(--text-primary)" }}>
-                  <option value="finish_to_start">Waiting on</option>
-                  <option value="blocks">Blocks</option>
-                </select>
-                <input value={depTaskId} onChange={e => setDepTaskId(e.target.value)}
-                  placeholder="Task UUID" style={{ flex: 1, padding: "4px 8px", border: "1px solid var(--border)", borderRadius: "4px", fontSize: "12px", background: "var(--bg)", color: "var(--text-primary)", outline: "none" }} />
-                <button onClick={addDependency} style={{ padding: "4px 10px", background: "var(--accent)", color: "white", border: "none", borderRadius: "4px", fontSize: "11px", cursor: "pointer" }}>Add</button>
+              <div style={{ marginTop: "6px" }}>
+                <div style={{ display: "flex", gap: "6px", alignItems: "center" }}>
+                  <select value={depType} onChange={e => setDepType(e.target.value)} style={{ padding: "4px 6px", border: "1px solid var(--border)", borderRadius: "4px", fontSize: "11px", background: "var(--bg)", color: "var(--text-primary)" }}>
+                    <option value="finish_to_start">Waiting on</option>
+                    <option value="blocks">Blocks</option>
+                  </select>
+                  <input autoFocus value={depQuery} onChange={e => setDepQuery(e.target.value)}
+                    placeholder="Search tasks by name…" style={{ flex: 1, padding: "4px 8px", border: "1px solid var(--border)", borderRadius: "4px", fontSize: "12px", background: "var(--bg)", color: "var(--text-primary)", outline: "none" }} />
+                </div>
+                {depQuery.trim().length >= 2 && (
+                  <div style={{ marginTop: "4px", border: "1px solid var(--border)", borderRadius: "6px", maxHeight: "200px", overflowY: "auto", background: "var(--bg)" }}>
+                    {depSearching && depResults.length === 0 && <div style={{ padding: "8px", fontSize: "12px", color: "var(--text-muted)" }}>Searching…</div>}
+                    {!depSearching && depResults.filter(r => r.task.id !== taskId).length === 0 && (
+                      <div style={{ padding: "8px", fontSize: "12px", color: "var(--text-muted)" }}>No matching tasks.</div>
+                    )}
+                    {depResults
+                      .filter(r => r.task.id !== taskId && !dependencies.some(d => d.dependsOnTaskId === r.task.id) && !blocking.some(b => b.taskId === r.task.id))
+                      .map(r => (
+                        <button key={r.task.id} onClick={() => addDependency(r)}
+                          style={{ display: "flex", alignItems: "center", gap: "8px", width: "100%", padding: "6px 8px", background: "none", border: "none", borderBottom: "1px solid var(--border)", cursor: "pointer", textAlign: "left", fontSize: "12px", color: "var(--text-primary)" }}
+                          onMouseEnter={e => (e.currentTarget.style.background = "var(--panel-hover)")}
+                          onMouseLeave={e => (e.currentTarget.style.background = "none")}
+                        >
+                          <span style={{ flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                            {r.task.title} <span style={{ color: "var(--text-muted)" }}>· {r.projectName}</span>
+                          </span>
+                          <StatusBadge status={r.task.status} />
+                        </button>
+                      ))}
+                  </div>
+                )}
+                {depError && <div style={{ fontSize: "11px", color: "#ef4444", marginTop: "4px" }}>{depError}</div>}
               </div>
             )}
           </div>

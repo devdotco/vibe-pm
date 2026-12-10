@@ -54,6 +54,7 @@ export async function GET(req: NextRequest, ctx: Ctx) {
     subtasks: subtasks?.subtasks ?? [],
     assignees: assignees?.assignees ?? [],
     dependencies: dependencies?.dependencies ?? [],
+    blocking: dependencies?.blocking ?? [],
     attachments: attachments?.attachments ?? [],
   });
 }
