@@ -1354,7 +1354,7 @@ export function ProjectListView({
    */
   const addTask = useCallback(async (group: TaskGroup) => {
     if (!newTaskTitle.trim()) { setAddingInSection(null); return; }
-    const body: Record<string, unknown> = { projectId, title: newTaskTitle.trim() };
+    const body: Record<string, unknown> = { projectId, title: newTaskTitle.trim(), placement: "bottom" };
     if (groupBy === "section") body.sectionId = group.sectionId ?? null;
     else if (groupBy === "priority") body.priority = group.key;
     else if (groupBy === "status") body.status = group.key;
@@ -1365,8 +1365,9 @@ export function ProjectListView({
     });
     if (await reportError(res, "Could not add the task")) return;
     const d = await res.json() as { task?: Task };
-    if (d.task) setTasks([d.task, ...tasks]);
-    setNewTaskTitle(""); setAddingInSection(null);
+    if (d.task) setTasks([...tasks, d.task]);
+    // Keep the row open so several tasks can be typed in a row; Escape or a blank Enter closes it.
+    setNewTaskTitle("");
   }, [newTaskTitle, projectId, tasks, setTasks, groupBy, reportError]);
 
   const addSubtask = useCallback(async (parentId: string, title: string) => {

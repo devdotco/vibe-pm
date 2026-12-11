@@ -7,7 +7,7 @@ import { dispatchEvent } from '@/lib/webhooks/dispatcher';
 import { fireProjectWebhooks } from '@/lib/webhooks';
 import { pusherServer, projectChannel } from '@/lib/pusher/server';
 import { positionBetween } from '@/lib/ordering';
-import { eq, and, isNull, asc, inArray } from 'drizzle-orm';
+import { eq, and, isNull, asc, desc, inArray } from 'drizzle-orm';
 import { sendTaskAssignedEmail } from '@/lib/email/notifications';
 import { validate, CreateTaskSchema } from '@/lib/validate';
 import { rateLimit } from '@/lib/rate-limit';
@@ -37,7 +37,7 @@ export async function POST(req: NextRequest) {
   const body = await req.json().catch(() => null);
   const v = validate(CreateTaskSchema, body);
   if (!v.success) return v.response;
-  const { projectId, sectionId: requestedSectionId, title, description, priority, assigneeId, dueDate, dueTime, startDate, labels, parentTaskId, estimatedMinutes } = v.data;
+  const { projectId, sectionId: requestedSectionId, title, description, priority, assigneeId, dueDate, dueTime, startDate, labels, parentTaskId, estimatedMinutes, placement } = v.data;
   // The schema defaults status, so ask the raw body whether the caller chose one.
   const statusExplicit = typeof (body as { status?: unknown } | null)?.status === 'string';
   const status = v.data.status;
@@ -79,11 +79,12 @@ export async function POST(req: NextRequest) {
           .where(and(eq(sections.projectId, projectId), eq(sections.orgId, user.orgId), eq(sections.isArchived, false))),
       });
 
-  // get first position in section so new tasks land at the top
-  const existing = await db.select({ position: tasks.position }).from(tasks)
+  // New tasks land at the top of their section, or at the foot when asked.
+  const bottom = placement === 'bottom';
+  const [edge] = await db.select({ position: tasks.position }).from(tasks)
     .where(and(eq(tasks.projectId, projectId), sectionId ? eq(tasks.sectionId, sectionId) : isNull(tasks.sectionId), isNull(tasks.deletedAt)))
-    .orderBy(asc(tasks.position)).limit(1);
-  const position = positionBetween(null, existing[0]?.position ?? null);
+    .orderBy(bottom ? desc(tasks.position) : asc(tasks.position)).limit(1);
+  const position = bottom ? positionBetween(edge?.position ?? null, null) : positionBetween(null, edge?.position ?? null);
   const assigneeIds = normalizeAssigneeIds(assigneeId);
 
   const [task] = await db.transaction(async (tx) => {

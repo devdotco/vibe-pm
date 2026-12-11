@@ -32,6 +32,10 @@ export const CreateTaskSchema = z.object({
   labels: z.array(z.string().max(50)).max(10).default([]),
   estimatedMinutes: z.number().int().min(0).max(100_000).optional(),
   parentTaskId: z.string().uuid().optional(),
+  // Where in its section the task lands. The list's inline row at the foot of a
+  // section asks for 'bottom' so the task appears where it was typed; everything
+  // else (the header "Add task", forms, imports) keeps the default, the top.
+  placement: z.enum(['top', 'bottom']).optional(),
 });
 
 /**
